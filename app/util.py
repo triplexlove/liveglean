@@ -164,3 +164,10 @@ def fmt_dt(value: str | None) -> str:
         return datetime.fromisoformat(value).strftime("%m-%d %H:%M:%S")
     except ValueError:
         return value
+
+
+def normalize_question(text: str) -> str:
+    """把问题归一化后用于跨场次聚合：去空白、标点和常见语气词。"""
+    text = re.sub(r"\s+", "", text or "")
+    text = re.sub(r"[，。！？、；：,.!?;:\"'“”‘’（）()【】\[\]…~～]+", "", text)
+    return text.lower()

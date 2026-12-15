@@ -7,15 +7,17 @@ from pathlib import Path
 from typing import Annotated
 from urllib.parse import urlparse
 
+import httpx
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from . import __version__
+from .douyin.client import USER_AGENT
 from .douyin.errors import DouyinError
 from .douyin.resolve import resolve_target
-from .douyin.room import ROOM_URL
+from .douyin.room import ROOM_URL, fetch_room, preview_stream_url
 from .runtime import Runtime
 from .scheduler import StreamerState
 from .util import describe_windows, parse_hhmm, windows_from_rows
@@ -133,6 +135,8 @@ def create_app(rt: Runtime) -> FastAPI:
         exists = bool(path and path.exists())
         return {
             **{k: v for k, v in rec.items() if k != "parts"},
+            "ai_status": rec.get("ai_status") or "none",
+            "ai_error": rec.get("ai_error"),
             "file_exists": exists,
             "filename": path.name if path else None,
             "url": f"/api/recordings/{rec['id']}/file" if exists else None,
@@ -239,6 +243,48 @@ def create_app(rt: Runtime) -> FastAPI:
     async def list_recordings(limit: int = 100, status: str | None = None):
         return [recording_payload(r) for r in rt.db.list_recordings(limit=min(limit, 500), status=status)]
 
+    @app.get("/api/streamers/{streamer_id}/live.flv")
+    async def live_preview(streamer_id: int):
+        """把主播的低码率直播流转发成本地 FLV，供界面实时观看（不落盘）。"""
+        row = get_streamer(streamer_id)
+        try:
+            room = await fetch_room(rt.client, row["web_rid"])
+        except DouyinError as e:
+            raise HTTPException(409, str(e)) from e
+        if not room.is_recordable:
+            raise HTTPException(409, "当前没有开播")
+        url = preview_stream_url(room)
+        if not url:
+            raise HTTPException(409, "拿不到直播流地址")
+        client = rt.client.stream_client()
+        request = client.build_request(
+            "GET", url, headers={"User-Agent": USER_AGENT, "Referer": "https://live.douyin.com/"}
+        )
+        try:
+            upstream = await client.send(request, stream=True)
+        except httpx.HTTPError as e:
+            await client.aclose()
+            raise HTTPException(502, f"连接直播流出错：{e.__class__.__name__}") from e
+        if upstream.status_code != 200:
+            status = upstream.status_code
+            await upstream.aclose()
+            await client.aclose()
+            raise HTTPException(502, f"直播流返回 HTTP {status}")
+
+        async def body():
+            try:
+                async for chunk in upstream.aiter_bytes(65536):
+                    yield chunk
+            finally:
+                await upstream.aclose()
+                await client.aclose()
+
+        return StreamingResponse(
+            body(),
+            media_type="video/x-flv",
+            headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
+        )
+
     @app.get("/api/recordings/{recording_id}/file")
     async def recording_file(recording_id: int):
         rec = rt.db.get_recording(recording_id)
@@ -246,6 +292,78 @@ def create_app(rt: Runtime) -> FastAPI:
         if path is None or not path.exists():
             raise HTTPException(404, "录像文件不存在")
         return FileResponse(path, media_type=MEDIA_TYPES.get(path.suffix, "application/octet-stream"))
+
+    @app.get("/api/recordings/{recording_id}/ai")
+    async def get_recording_ai(recording_id: int):
+        rec = rt.db.get_recording(recording_id)
+        if rec is None:
+            raise HTTPException(404, "录像记录不存在")
+        report = rt.db.get_ai_report(recording_id)
+        transcript = rt.db.get_transcript(recording_id)
+        return {
+            "status": rec.get("ai_status") or "none",
+            "error": rec.get("ai_error"),
+            "report": report,
+            "transcript": {
+                "engine": transcript.get("engine"),
+                "duration_sec": transcript.get("duration_sec"),
+                "segment_count": len(transcript.get("segments") or []),
+            } if transcript else None,
+        }
+
+    @app.post("/api/recordings/{recording_id}/analyze")
+    async def analyze_recording(recording_id: int):
+        rec = rt.db.get_recording(recording_id)
+        if rec is None:
+            raise HTTPException(404, "录像记录不存在")
+        if rec.get("status") == "recording":
+            raise HTTPException(409, "这段录像还在录制中")
+        if not rec.get("file_path") or not Path(rec["file_path"]).exists():
+            raise HTTPException(400, "录像文件不存在，无法分析")
+        if not rt.db.queue_ai(recording_id):
+            raise HTTPException(400, "无法加入分析队列")
+        return recording_payload(rt.db.get_recording(recording_id))
+
+    @app.get("/api/knowledge")
+    async def knowledge(q: str = ""):
+        rows = rt.db.knowledge(q, limit=1000)
+        groups: dict[str, dict] = {}
+        for row in rows:
+            key = row.get("question_key") or row.get("question") or ""
+            item = groups.get(key)
+            if item is None:
+                item = groups[key] = {
+                    "key": key,
+                    "question": row.get("question") or "",
+                    "count": 0,
+                    "status": row.get("status") or "unanswered",
+                    "answer": "",
+                    "answer_quote": "",
+                    "confidence": 0.0,
+                    "askers": [],
+                    "sources": [],
+                    "latest_at": row.get("created_at") or "",
+                }
+            item["count"] += 1
+            # 取最近一次已回答的内容作为代表回答
+            if row.get("status") != "unanswered" and row.get("answer"):
+                item["answer"] = row.get("answer") or ""
+                item["answer_quote"] = row.get("answer_quote") or ""
+                item["status"] = row.get("status") or "answered"
+                item["confidence"] = max(item["confidence"], float(row.get("confidence") or 0))
+            for nick in row.get("askers") or []:
+                if nick not in item["askers"]:
+                    item["askers"].append(nick)
+            rid = row.get("recording_id")
+            if rid and not any(s["recording_id"] == rid for s in item["sources"]):
+                item["sources"].append({
+                    "recording_id": rid,
+                    "title": row.get("recording_title") or "",
+                    "started_at": row.get("recording_started_at") or "",
+                    "streamer_name": row.get("streamer_name") or "",
+                })
+        result = sorted(groups.values(), key=lambda x: (-x["count"], x["latest_at"]))
+        return result[:200]
 
     @app.delete("/api/recordings/{recording_id}")
     async def delete_recording(recording_id: int, delete_file: bool = False):

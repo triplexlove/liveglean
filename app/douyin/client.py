@@ -39,11 +39,15 @@ class DouyinClient:
         self.proxy_mode = proxy_mode
         self.proxy_url = proxy_url.strip() if proxy_mode == "custom" else ""
 
-    def _build(self) -> httpx.AsyncClient:
-        timeout = httpx.Timeout(15.0, connect=10.0)
+    def _build(self, read_timeout: float = 15.0) -> httpx.AsyncClient:
+        timeout = httpx.Timeout(read_timeout, connect=10.0)
         if self.proxy_mode == "custom" and self.proxy_url:
             return httpx.AsyncClient(proxy=self.proxy_url, follow_redirects=True, timeout=timeout)
         return httpx.AsyncClient(follow_redirects=True, timeout=timeout, trust_env=self.proxy_mode == "system")
+
+    def stream_client(self) -> httpx.AsyncClient:
+        """给直播预览用的客户端：读超时更长，避免直播流中途断档时立刻报错。"""
+        return self._build(read_timeout=30.0)
 
     def _ensure(self) -> httpx.AsyncClient:
         key = (self.proxy_mode, self.proxy_url)

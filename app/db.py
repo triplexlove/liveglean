@@ -39,7 +39,9 @@ CREATE TABLE IF NOT EXISTS recordings (
     file_path     TEXT,
     parts         TEXT NOT NULL DEFAULT '[]',
     size_bytes    INTEGER NOT NULL DEFAULT 0,
-    duration_sec  REAL NOT NULL DEFAULT 0
+    duration_sec  REAL NOT NULL DEFAULT 0,
+    ai_status     TEXT NOT NULL DEFAULT 'none',  -- none | queued | transcribing | analyzing | completed | failed
+    ai_error      TEXT
 );
 CREATE TABLE IF NOT EXISTS streamer_state (
     streamer_id    INTEGER PRIMARY KEY REFERENCES streamers(id) ON DELETE CASCADE,
@@ -54,6 +56,55 @@ CREATE TABLE IF NOT EXISTS settings (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS transcripts (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    recording_id INTEGER UNIQUE REFERENCES recordings(id) ON DELETE CASCADE,
+    engine       TEXT NOT NULL DEFAULT '',
+    language     TEXT NOT NULL DEFAULT 'zh',
+    duration_sec REAL NOT NULL DEFAULT 0,
+    segments     TEXT NOT NULL DEFAULT '[]',
+    created_at   TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS chat_messages (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    recording_id INTEGER NOT NULL REFERENCES recordings(id) ON DELETE CASCADE,
+    streamer_id  INTEGER,
+    t_sec        REAL NOT NULL DEFAULT 0,
+    nickname     TEXT NOT NULL DEFAULT '',
+    text         TEXT NOT NULL DEFAULT '',
+    kind         TEXT NOT NULL DEFAULT 'chat',
+    created_at   TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_chat_recording ON chat_messages(recording_id);
+CREATE TABLE IF NOT EXISTS ai_reports (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    recording_id INTEGER UNIQUE REFERENCES recordings(id) ON DELETE CASCADE,
+    summary      TEXT NOT NULL DEFAULT '',
+    topics       TEXT NOT NULL DEFAULT '[]',
+    key_points   TEXT NOT NULL DEFAULT '[]',
+    model        TEXT NOT NULL DEFAULT '',
+    engine       TEXT NOT NULL DEFAULT '',
+    usage        TEXT NOT NULL DEFAULT '{}',
+    created_at   TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS qa_pairs (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    recording_id INTEGER REFERENCES recordings(id) ON DELETE CASCADE,
+    streamer_id  INTEGER,
+    question     TEXT NOT NULL DEFAULT '',
+    question_key TEXT NOT NULL DEFAULT '',
+    answer       TEXT NOT NULL DEFAULT '',
+    answer_quote TEXT NOT NULL DEFAULT '',
+    asked_at     REAL NOT NULL DEFAULT 0,
+    answered_at  REAL NOT NULL DEFAULT 0,
+    status       TEXT NOT NULL DEFAULT 'unanswered',
+    confidence   REAL NOT NULL DEFAULT 0,
+    askers       TEXT NOT NULL DEFAULT '[]',
+    verified     INTEGER NOT NULL DEFAULT 0,
+    created_at   TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_qa_recording ON qa_pairs(recording_id);
+CREATE INDEX IF NOT EXISTS idx_qa_key ON qa_pairs(question_key);
 """
 
 _COLUMNS: dict[str, set[str]] = {}
@@ -71,6 +122,22 @@ class Database:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self._conn() as conn:
             conn.executescript(SCHEMA)
+            self._migrate(conn)
+
+    @staticmethod
+    def _migrate(conn: sqlite3.Connection) -> None:
+        """给旧数据库补新增的列。"""
+        additions = {
+            "recordings": {
+                "ai_status": "TEXT NOT NULL DEFAULT 'none'",
+                "ai_error": "TEXT",
+            }
+        }
+        for table, cols in additions.items():
+            existing = {row[1] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+            for name, decl in cols.items():
+                if name not in existing:
+                    conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {decl}")
 
     def _conn(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.path, timeout=15)
@@ -255,3 +322,167 @@ class Database:
                 "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
                 [(k, json.dumps(v, ensure_ascii=False)) for k, v in data.items()],
             )
+
+    # ---------- 转写、弹幕、AI 报告 ----------
+
+    def save_transcript(self, recording_id: int, engine: str, language: str, duration_sec: float, segments: list) -> None:
+        with self._conn() as conn:
+            conn.execute(
+                "INSERT INTO transcripts (recording_id, engine, language, duration_sec, segments, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(recording_id) DO UPDATE SET "
+                "engine = excluded.engine, language = excluded.language, duration_sec = excluded.duration_sec, "
+                "segments = excluded.segments, created_at = excluded.created_at",
+                (recording_id, engine, language, float(duration_sec), json.dumps(segments, ensure_ascii=False),
+                 datetime.now().isoformat(timespec="seconds")),
+            )
+
+    def get_transcript(self, recording_id: int) -> dict | None:
+        with self._conn() as conn:
+            row = conn.execute("SELECT * FROM transcripts WHERE recording_id = ?", (recording_id,)).fetchone()
+        if row is None:
+            return None
+        data = dict(row)
+        try:
+            data["segments"] = json.loads(data.get("segments") or "[]")
+        except ValueError:
+            data["segments"] = []
+        return data
+
+    def add_chat_message(self, recording_id: int, streamer_id: int | None, t_sec: float,
+                         nickname: str, text: str, kind: str = "chat") -> None:
+        with self._conn() as conn:
+            conn.execute(
+                "INSERT INTO chat_messages (recording_id, streamer_id, t_sec, nickname, text, kind, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (recording_id, streamer_id, float(t_sec), nickname, text, kind,
+                 datetime.now().isoformat(timespec="seconds")),
+            )
+
+    def list_chat_messages(self, recording_id: int) -> list[dict]:
+        with self._conn() as conn:
+            rows = conn.execute(
+                "SELECT * FROM chat_messages WHERE recording_id = ? ORDER BY t_sec, id", (recording_id,)
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def clear_chat_messages(self, recording_id: int) -> None:
+        with self._conn() as conn:
+            conn.execute("DELETE FROM chat_messages WHERE recording_id = ?", (recording_id,))
+
+    def set_ai_status(self, recording_id: int, status: str, error: str | None = None) -> None:
+        with self._conn() as conn:
+            conn.execute(
+                "UPDATE recordings SET ai_status = ?, ai_error = ? WHERE id = ?",
+                (status, error, recording_id),
+            )
+
+    def queue_ai(self, recording_id: int) -> bool:
+        with self._conn() as conn:
+            cur = conn.execute(
+                "UPDATE recordings SET ai_status = 'queued', ai_error = NULL "
+                "WHERE id = ? AND status != 'recording' AND file_path IS NOT NULL",
+                (recording_id,),
+            )
+            return cur.rowcount > 0
+
+    def next_queued_ai(self) -> dict | None:
+        with self._conn() as conn:
+            row = conn.execute(
+                "SELECT * FROM recordings WHERE ai_status = 'queued' ORDER BY id LIMIT 1"
+            ).fetchone()
+        return dict(row) if row else None
+
+    def reset_interrupted_ai(self) -> int:
+        """服务重启后，把上次没跑完的分析重新排队。"""
+        with self._conn() as conn:
+            cur = conn.execute(
+                "UPDATE recordings SET ai_status = 'queued' WHERE ai_status IN ('transcribing', 'analyzing')"
+            )
+            return cur.rowcount
+
+    def save_ai_report(self, recording_id: int, streamer_id: int | None, summary: str, topics: list,
+                       key_points: list, model: str, engine: str, usage: dict, qa: list) -> int:
+        from .util import normalize_question
+
+        now = datetime.now().isoformat(timespec="seconds")
+        with self._conn() as conn:
+            conn.execute("DELETE FROM ai_reports WHERE recording_id = ?", (recording_id,))
+            conn.execute("DELETE FROM qa_pairs WHERE recording_id = ?", (recording_id,))
+            cur = conn.execute(
+                "INSERT INTO ai_reports (recording_id, summary, topics, key_points, model, engine, usage, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (recording_id, summary, json.dumps(topics, ensure_ascii=False),
+                 json.dumps(key_points, ensure_ascii=False), model, engine,
+                 json.dumps(usage or {}, ensure_ascii=False), now),
+            )
+            for item in qa:
+                conn.execute(
+                    "INSERT INTO qa_pairs (recording_id, streamer_id, question, question_key, answer, answer_quote, "
+                    "asked_at, answered_at, status, confidence, askers, verified, created_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        recording_id, streamer_id,
+                        str(item.get("question") or "").strip(),
+                        normalize_question(str(item.get("question") or "")),
+                        str(item.get("answer") or "").strip(),
+                        str(item.get("answer_quote") or "").strip(),
+                        float(item.get("asked_at") or 0),
+                        float(item.get("answered_at") or 0),
+                        str(item.get("status") or "unanswered"),
+                        float(item.get("confidence") or 0),
+                        json.dumps(item.get("askers") or [], ensure_ascii=False),
+                        1 if item.get("verified") else 0,
+                        now,
+                    ),
+                )
+            return int(cur.lastrowid)
+
+    def get_ai_report(self, recording_id: int) -> dict | None:
+        with self._conn() as conn:
+            report = conn.execute(
+                "SELECT * FROM ai_reports WHERE recording_id = ?", (recording_id,)
+            ).fetchone()
+            if report is None:
+                return None
+            qa_rows = conn.execute(
+                "SELECT * FROM qa_pairs WHERE recording_id = ? ORDER BY asked_at, id", (recording_id,)
+            ).fetchall()
+        data = dict(report)
+        for key, default in (("topics", []), ("key_points", []), ("usage", {})):
+            try:
+                data[key] = json.loads(data.get(key) or "null") or default
+            except ValueError:
+                data[key] = default
+        qa = []
+        for row in qa_rows:
+            item = dict(row)
+            try:
+                item["askers"] = json.loads(item.get("askers") or "[]")
+            except ValueError:
+                item["askers"] = []
+            item["verified"] = bool(item.get("verified"))
+            qa.append(item)
+        data["qa"] = qa
+        return data
+
+    def knowledge(self, query: str = "", limit: int = 500) -> list[dict]:
+        """所有已抽取的问答，附带所属录像标题，供知识库聚合。"""
+        like = f"%{query.strip()}%"
+        with self._conn() as conn:
+            rows = conn.execute(
+                "SELECT q.*, r.title AS recording_title, r.started_at AS recording_started_at, "
+                "r.streamer_name AS streamer_name "
+                "FROM qa_pairs q LEFT JOIN recordings r ON r.id = q.recording_id "
+                "WHERE q.question != '' AND (? = '' OR q.question LIKE ? OR q.answer LIKE ? OR q.answer_quote LIKE ?) "
+                "ORDER BY q.id DESC LIMIT ?",
+                (query.strip(), like, like, like, limit),
+            ).fetchall()
+        out = []
+        for row in rows:
+            item = dict(row)
+            try:
+                item["askers"] = json.loads(item.get("askers") or "[]")
+            except ValueError:
+                item["askers"] = []
+            out.append(item)
+        return out

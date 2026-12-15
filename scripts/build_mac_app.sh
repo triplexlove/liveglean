@@ -12,6 +12,10 @@ EXEC_NAME="DouyinRecorder"
 VERSION="$(sed -nE 's/^__version__ = "([^"]+)".*/\1/p' app/__init__.py)"
 FFMPEG_URL="https://github.com/eugeneware/ffmpeg-static/releases/download/b6.1.1/ffmpeg-darwin-arm64.gz"
 FFMPEG_CACHE="$ROOT/.cache/ffmpeg"
+DOUYIN_LIVE_VERSION="v2.4.1"
+DOUYIN_LIVE_URL="https://github.com/jwwsjlm/douyinLive/releases/download/v2.4.1/douyinLive-v2.4.1-c79f2ee64603-darwin-arm64.tar.gz"
+DOUYIN_LIVE_SHA256="73b71de27b67a5514c77eb1748472f1ed4e11813cb65b5bd46a3e84ce9549b54"
+DOUYIN_LIVE_CACHE="$ROOT/.cache/douyinLive-$DOUYIN_LIVE_VERSION"
 BUILD="$ROOT/build"
 DIST="$ROOT/dist"
 APP="$DIST/$APP_NAME.app"
@@ -40,7 +44,7 @@ rm -rf "$RES/python/lib/python3.12/test" "$RES/python/lib/python3.12/idlelib" \
 echo "==> 安装依赖"
 mkdir -p "$RES/site-packages"
 uv pip install --quiet --target "$RES/site-packages" \
-  "fastapi==0.168.1" "uvicorn==0.57.0" "httpx==0.29.0"
+  "fastapi==0.168.1" "uvicorn==0.57.0" "httpx==0.29.0" "websockets==17.4"
 
 # 3. 后端代码 + 网页界面
 echo "==> 复制后端代码"
@@ -49,7 +53,7 @@ rsync -a --exclude '__pycache__' --exclude '*.pyc' --exclude '.DS_Store' "$ROOT/
 
 # 验证打包后的 Python + 依赖能跑
 env -i HOME="$HOME" PATH=/usr/bin:/bin PYTHONPATH="$RES/backend:$RES/site-packages" \
-  "$RES/python/bin/python3.12" -c "import app, fastapi, uvicorn, httpx, sqlite3, ssl; print('    运行时自检通过')"
+  "$RES/python/bin/python3.12" -c "import app, fastapi, uvicorn, httpx, websockets, sqlite3, ssl; print('    运行时自检通过')"
 
 # 4. 静态 ffmpeg（只依赖系统库）
 if [ ! -x "$FFMPEG_CACHE" ]; then
@@ -63,6 +67,29 @@ echo "==> 复制 ffmpeg"
 cp "$FFMPEG_CACHE" "$RES/ffmpeg"
 chmod +x "$RES/ffmpeg"
 "$RES/ffmpeg" -hide_banner -version | head -1 | sed 's/^/    /'
+
+# 4.5 MIT 弹幕采集服务 douyinLive（免登录）
+if [ ! -x "$DOUYIN_LIVE_CACHE" ]; then
+  echo "==> 下载弹幕采集服务 douyinLive $DOUYIN_LIVE_VERSION"
+  mkdir -p "$(dirname "$DOUYIN_LIVE_CACHE")"
+  TARBALL="$ROOT/.cache/douyinLive-$DOUYIN_LIVE_VERSION.tar.gz"
+  curl -fsSL --max-time 180 -o "$TARBALL" "$DOUYIN_LIVE_URL"
+  echo "$DOUYIN_LIVE_SHA256  $TARBALL" | shasum -a 256 -c - >/dev/null
+  EXTRACT="$(mktemp -d)"
+  tar xzf "$TARBALL" -C "$EXTRACT" douyinLive
+  cp "$EXTRACT/douyinLive" "$DOUYIN_LIVE_CACHE"
+  chmod +x "$DOUYIN_LIVE_CACHE"
+  rm -rf "$EXTRACT"
+fi
+echo "==> 复制弹幕采集服务"
+cp "$DOUYIN_LIVE_CACHE" "$RES/douyinLive"
+chmod +x "$RES/douyinLive"
+
+# 4.6 Apple 系统语音转写助手（macOS 26+）
+echo "==> 编译 Apple 语音转写助手"
+swiftc -O -swift-version 5 -target arm64-apple-macos26.0 -parse-as-library \
+  -framework Speech -framework AVFoundation -framework CoreMedia \
+  -o "$RES/speech_transcribe" launcher/speech_transcribe.swift
 
 # 5. 图标
 echo "==> 生成图标"
@@ -98,6 +125,8 @@ cat > "$APP/Contents/Info.plist" <<EOF
   <key>NSPrincipalClass</key><string>NSApplication</string>
   <key>NSAppTransportSecurity</key>
   <dict><key>NSAllowsLocalNetworking</key><true/></dict>
+  <key>NSSpeechRecognitionUsageDescription</key>
+  <string>用于把直播录像中的语音在本地转写成学习笔记。</string>
 </dict>
 </plist>
 EOF
@@ -124,6 +153,11 @@ cat > "$DMGSRC/使用说明.txt" <<'EOF'
    点「仍要打开」，再确认一次。只需要做这一次。
 3. 打开后在窗口里粘贴主播的主页分享链接，点「添加主播」，
    再点卡片上的「定时」设置监控时段即可。
+
+AI 学习笔记：
+- 录完直播后会自动生成学习笔记和观众问答（需要 macOS 26 或更新）。
+- 使用前在「设置 → AI 学习笔记」里填写 AI 接口地址、模型和 Key。
+- 录像库里有「AI 笔记」按钮，问答时间戳可以跳到录像原声。
 
 说明：
 - 关掉窗口或退出应用，后台录制不会中断；直播开始时电脑要保持开机、不睡眠。

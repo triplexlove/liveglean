@@ -401,10 +401,12 @@ dialog.dialog::backdrop { background: var(--color-backdrop); backdrop-filter: bl
 /* 播放器 */
 .player-card { width: min(960px, calc(100vw - 32px)); padding: 0; overflow: hidden; gap: 0; }
 .player-card video { display: block; width: 100%; max-height: calc(100vh - 180px); background: #000; aspect-ratio: 16 / 9; object-fit: contain; }
+#live-video { width: auto; max-width: 100%; height: auto; aspect-ratio: auto; margin: 0 auto; max-height: calc(100vh - 200px); min-width: 280px; }
 .player-meta { display: flex; align-items: center; gap: 12px; padding: 12px 16px; border-top: 1px solid var(--color-border); }
 .player-meta .title { flex: 1; min-width: 0; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .player-meta .sub { color: var(--color-foreground-muted); font-size: var(--text-xs); }
 .player-toolbar { display: flex; align-items: center; gap: 8px; padding: 10px 16px 14px; color: var(--color-foreground-muted); font-size: var(--text-xs); }
+.player-toolbar .spacer { flex: 1; }
 .player-toolbar .path { flex: 1; min-width: 0; font-family: var(--font-mono); font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; user-select: all; }
 
 /* ---------- 提示条 ---------- */
@@ -441,3 +443,69 @@ dialog.dialog::backdrop { background: var(--color-backdrop); backdrop-filter: bl
   .rec-row { grid-template-columns: 1fr; }
   .rec-actions { justify-content: flex-end; }
 }
+
+/* ---------- AI 学习笔记 ---------- */
+.settings-divider {
+  margin-top: 6px; padding-top: 14px;
+  border-top: 1px solid var(--color-border);
+  font-size: var(--text-sm); font-weight: 600; color: var(--color-foreground-muted);
+}
+.pill-ai { background: var(--color-primary-soft); color: var(--color-primary); }
+.pill-ai::before { animation: pulse 1.2s ease-in-out infinite; }
+.pill-answered { background: var(--color-success-soft); color: var(--color-success); }
+.pill-partial { background: var(--color-warning-soft); color: var(--color-warning); }
+.pill-unanswered { background: var(--color-surface-muted); color: var(--color-foreground-muted); }
+
+.ai-card { width: min(860px, calc(100vw - 32px)); }
+.ai-body { display: grid; gap: 18px; min-height: 80px; }
+.ai-empty { padding: 28px 12px; text-align: center; color: var(--color-foreground-muted); font-size: var(--text-sm); }
+.ai-section { display: grid; gap: 8px; }
+.ai-label { font-size: var(--text-xs); font-weight: 600; color: var(--color-foreground-muted); letter-spacing: 0.04em; }
+.ai-summary { font-size: var(--text-lg); line-height: 1.65; font-weight: 500; }
+.ai-topics { display: flex; flex-wrap: wrap; gap: 6px; }
+.ai-topic {
+  padding: 3px 10px; border-radius: var(--radius-full);
+  background: var(--color-primary-soft); color: var(--color-primary); font-size: var(--text-xs);
+}
+.ai-kp { display: grid; gap: 8px; margin: 0; padding: 0; list-style: none; }
+.ai-kp li { display: flex; align-items: flex-start; gap: 8px; padding: 10px 12px; background: var(--color-surface-muted); border-radius: var(--radius-md); font-size: var(--text-sm); line-height: 1.6; }
+.ai-kp li .kp-text { flex: 1; }
+.ts-btn {
+  flex: none; border: none; cursor: pointer;
+  padding: 2px 7px; border-radius: 6px;
+  background: var(--color-primary-soft); color: var(--color-primary);
+  font-family: var(--font-mono); font-size: 11px;
+}
+.ts-btn:hover { filter: brightness(1.1); }
+.qa-list { display: grid; gap: 10px; }
+.qa-item { padding: 14px; border: 1px solid var(--color-border); border-radius: var(--radius-md); display: grid; gap: 8px; }
+.qa-q { display: flex; align-items: flex-start; gap: 8px; flex-wrap: wrap; font-weight: 600; font-size: var(--text-base); }
+.qa-q .pill { flex: none; }
+.qa-q .q-text { flex: 1; min-width: 180px; }
+.qa-meta { display: flex; flex-wrap: wrap; gap: 4px 12px; color: var(--color-foreground-muted); font-size: var(--text-xs); }
+.qa-answer { font-size: var(--text-sm); line-height: 1.65; white-space: pre-wrap; }
+.qa-quote {
+  margin: 0; padding: 8px 12px;
+  border-left: 3px solid var(--color-primary);
+  background: var(--color-surface-muted);
+  border-radius: 0 var(--radius-sm) var(--radius-sm) 0;
+  color: var(--color-foreground-muted); font-size: var(--text-sm); line-height: 1.65;
+}
+.qa-quote::before { content: "原话："; color: var(--color-foreground-muted); }
+.ai-unanswered { display: grid; gap: 6px; margin: 0; padding: 0; list-style: none; }
+.ai-unanswered li { padding: 8px 12px; border-radius: var(--radius-sm); background: var(--color-surface-muted); font-size: var(--text-sm); }
+
+.knowledge-card { width: min(860px, calc(100vw - 32px)); }
+.knowledge-list { display: grid; gap: 8px; max-height: 52vh; overflow: auto; padding-right: 2px; }
+.k-item { padding: 12px 14px; border: 1px solid var(--color-border); border-radius: var(--radius-md); display: grid; gap: 6px; }
+.k-head { display: flex; align-items: flex-start; gap: 8px; flex-wrap: wrap; }
+.k-q { flex: 1; min-width: 180px; font-weight: 600; font-size: var(--text-sm); }
+.k-count { flex: none; font-size: var(--text-xs); color: var(--color-foreground-muted); }
+.k-answer { font-size: var(--text-sm); color: var(--color-foreground); line-height: 1.6; }
+.k-sources { display: flex; flex-wrap: wrap; gap: 6px; }
+.k-source {
+  border: none; background: var(--color-surface-muted); color: var(--color-foreground-muted);
+  padding: 3px 8px; border-radius: 6px; font-size: var(--text-xs); cursor: pointer;
+}
+.k-source:hover { color: var(--color-primary); }
+.k-empty { padding: 28px 12px; text-align: center; color: var(--color-foreground-muted); font-size: var(--text-sm); }

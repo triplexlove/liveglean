@@ -24,6 +24,7 @@ def default_output_dir() -> Path:
 DEFAULT_SETTINGS: dict = {
     "output_dir": "",  # 留空 → 项目目录下的 recordings
     "record_format": "mp4",  # mp4（录完转封装）| ts（原始分片）| flv
+    "video_quality": "standard",  # original（原画不转码）| standard（H.264 720p）| compact（H.265 720p）
     "keep_original": False,  # 转封装后是否保留原始 ts 分片
     "poll_interval_sec": 60,  # 时段内检查开播状态的间隔
     "stall_timeout_sec": 45,  # 多久没有新数据判定为卡死并重连
@@ -32,10 +33,21 @@ DEFAULT_SETTINGS: dict = {
     "proxy_url": "",  # proxy_mode = custom 时使用，例如 http://127.0.0.1:7897
     "notify": True,  # 开播 / 录制结束时发 macOS 通知
     "ffmpeg_path": "",  # 留空 → 自动查找
+    # AI 学习笔记
+    "ai_enabled": True,
+    "ai_auto_analyze": True,  # 录制结束后自动分析
+    "ai_chat_capture": True,  # 录制时采集直播弹幕
+    "ai_base_url": "",  # OpenAI 兼容接口，例如 http://127.0.0.1:3425/v1
+    "ai_model": "",  # 例如 opencode-go/deepseek-v4.1-flash
+    "ai_api_key": "",  # 本地服务可随便填；云端填真实 Key
+    "ai_transcribe_engine": "apple",  # apple（系统离线语音，macOS 26+）
 }
 
 _FORMATS = ("mp4", "ts", "flv")
+_QUALITIES = ("original", "standard", "compact")
 _PROXY_MODES = ("direct", "system", "custom")
+_TRANSCRIBE_ENGINES = ("apple",)
+_BOOL_KEYS = ("keep_original", "notify", "ai_enabled", "ai_auto_analyze", "ai_chat_capture")
 _INT_KEYS = ("poll_interval_sec", "stall_timeout_sec", "min_free_gb")
 
 
@@ -46,6 +58,34 @@ def find_ffmpeg(explicit: str = "") -> str:
     if env_path and Path(env_path).expanduser().exists():
         return str(Path(env_path).expanduser())
     return shutil.which("ffmpeg") or "/opt/homebrew/bin/ffmpeg"
+
+
+def _existing_path(candidates: list[str | None]) -> str:
+    for raw in candidates:
+        if not raw:
+            continue
+        path = Path(raw).expanduser()
+        if path.exists():
+            return str(path)
+    return ""
+
+
+def find_speech_helper() -> str:
+    """Apple 语音转写助手：打包 App 里在 Resources/，开发时在 bin/。"""
+    return _existing_path([
+        os.environ.get("DOUYIN_SPEECH_HELPER"),
+        str(PROJECT_ROOT / "bin" / "speech_transcribe"),
+        str(PROJECT_ROOT.parent / "speech_transcribe"),
+    ])
+
+
+def find_live_binary() -> str:
+    """MIT 的 douyinLive 弹幕采集服务。"""
+    return _existing_path([
+        os.environ.get("DOUYIN_LIVE_BINARY"),
+        str(PROJECT_ROOT / "bin" / "douyinLive"),
+        str(PROJECT_ROOT.parent / "douyinLive"),
+    ])
 
 
 class Settings:
@@ -79,22 +119,37 @@ class Settings:
                 merged[key] = self._int(value, key, lo=10, hi=3600)
             elif key == "min_free_gb":
                 merged[key] = self._int(value, key, lo=0, hi=1000)
-            elif key in ("keep_original", "notify"):
+            elif key in _BOOL_KEYS:
                 merged[key] = self._bool(value)
             elif key == "record_format":
                 if value not in _FORMATS:
                     raise ValueError("保存格式只能是 mp4、ts 或 flv")
                 merged[key] = value
+            elif key == "video_quality":
+                if value not in _QUALITIES:
+                    raise ValueError("录制画质只能是原画、标准或省空间")
+                merged[key] = value
             elif key == "proxy_mode":
                 if value not in _PROXY_MODES:
                     raise ValueError("代理模式只能是 direct、system 或 custom")
                 merged[key] = value
+            elif key == "ai_transcribe_engine":
+                if value not in _TRANSCRIBE_ENGINES:
+                    raise ValueError("转写引擎目前只支持 apple")
+                merged[key] = value
+            elif key == "ai_base_url":
+                url = str(value or "").strip().rstrip("/")
+                if url and not url.startswith(("http://", "https://")):
+                    raise ValueError("AI 接口地址需要以 http:// 或 https:// 开头")
+                merged[key] = url
             else:
                 merged[key] = str(value or "").strip()
         if merged["proxy_mode"] == "custom" and not merged["proxy_url"]:
             raise ValueError("自定义代理需要填写代理地址")
         if merged["proxy_mode"] != "custom":
             merged["proxy_url"] = ""
+        if merged["video_quality"] != "original" and merged["record_format"] == "flv":
+            raise ValueError("FLV 格式不支持压缩画质，请把保存格式改成 MP4 或 TS")
         if merged["output_dir"]:
             path = Path(merged["output_dir"]).expanduser()
             try:

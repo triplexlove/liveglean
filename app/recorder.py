@@ -25,6 +25,13 @@ RESTART_DELAY = 3
 STOP_GRACE_SEC = 15  # 停止时给 ffmpeg 收尾写文件的时间
 REMUX_TIMEOUT_SEC = 1800
 
+# 把竖屏/横屏统一限制在短边 720，帧率降到 30，明显减小体积
+SCALE_FILTER = (
+    "scale=w='if(gt(iw,ih),min(1280,iw),min(720,iw))':"
+    "h='if(gt(iw,ih),min(720,ih),min(1280,ih))':"
+    "force_original_aspect_ratio=decrease,fps=30"
+)
+
 
 @dataclass
 class Part:
@@ -47,6 +54,7 @@ class RecordingSession:
         self.room_id = room.room_id
         self.started_at = datetime.now()
         self.stop_at = stop_at
+        self.quality = manager.settings.get("video_quality")  # 一场录制内固定，避免中途换档
         self.parts: list[Part] = []
         self.stop_requested = False
         self.status = "recording"  # recording | completed | stopped | failed
@@ -57,9 +65,14 @@ class RecordingSession:
         self._last_progress = time.monotonic()
         self._stalled = False
         self._recent_errors: list[str] = []
+        self.chat_task: asyncio.Task | None = None
         self.task = asyncio.create_task(self._supervise(room))
 
     # ---------- 对外 ----------
+
+    def current_video_seconds(self) -> float:
+        """当前录制到的媒体时间（秒），弹幕时间戳用它对齐最终录像。"""
+        return sum(p.elapsed for p in self.parts) + self._part_elapsed
 
     def snapshot(self) -> dict:
         elapsed = sum(p.elapsed for p in self.parts) + self._part_elapsed
@@ -156,7 +169,7 @@ class RecordingSession:
     async def _record_part(self, url: str) -> Part:
         part = Part(path=self._part_path(len(self.parts) + 1))
         part.path.parent.mkdir(parents=True, exist_ok=True)
-        cmd = self.manager.ffmpeg_cmd(url, part.path)
+        cmd = self.manager.ffmpeg_cmd(url, part.path, self.quality)
         log.info("开始拉流：%s", part.path.name)
         self._process = proc = await asyncio.create_subprocess_exec(
             *cmd,
@@ -257,6 +270,10 @@ class RecordingSession:
 
     async def _finalize(self) -> None:
         self.manager.forget(self.streamer["id"])
+        if self.chat_task is not None:
+            self.chat_task.cancel()
+            await asyncio.gather(self.chat_task, return_exceptions=True)
+            self.chat_task = None
         status = self.status
         recorded = [p for p in self.parts if p.path.exists()]
         if not recorded and status != "stopped":
@@ -265,7 +282,7 @@ class RecordingSession:
         fmt = self.manager.settings.get("record_format")
         if recorded and fmt in ("mp4", "flv"):
             target = recorded[0].path.with_suffix(f".{fmt}")
-            if await self.manager.remux(recorded, target):
+            if await self.manager.remux(recorded, target, quality=self.quality):
                 kept = [target]
                 if not self.manager.settings.get("keep_original"):
                     for p in recorded:
@@ -286,6 +303,11 @@ class RecordingSession:
         )
         log.info("录制收尾：status=%s duration=%s size=%s file=%s", status, fmt_duration(duration), size,
                  kept[0].name if kept else "无")
+        if kept and status in ("completed", "stopped") and self.manager.settings.get("ai_enabled") \
+                and self.manager.settings.get("ai_auto_analyze") \
+                and self.manager.settings.get("ai_base_url") and self.manager.settings.get("ai_model"):
+            if self.manager.db.queue_ai(self.id):
+                log.info("已加入 AI 分析队列：录像 #%s", self.id)
         name = self.streamer["nickname"]
         if status == "completed":
             await notify(name, f"下播了，录制结束，时长 {fmt_duration(duration)}")
@@ -298,10 +320,11 @@ class RecordingSession:
 class RecorderManager:
     """管理所有正在进行的录制会话。"""
 
-    def __init__(self, db, settings, client) -> None:
+    def __init__(self, db, settings, client, chat_capture=None) -> None:
         self.db = db
         self.settings = settings
         self.client = client
+        self.chat_capture = chat_capture
         self.sessions: dict[int, RecordingSession] = {}
 
     def get(self, streamer_id: int) -> RecordingSession | None:
@@ -313,15 +336,26 @@ class RecorderManager:
     def env(self) -> dict:
         return child_env(self.settings.get("proxy_mode"), self.settings.get("proxy_url"))
 
-    def ffmpeg_cmd(self, url: str, out_path: Path) -> list[str]:
-        return [
+    def ffmpeg_cmd(self, url: str, out_path: Path, quality: str = "original") -> list[str]:
+        """拉流命令。quality: original 直接复制；standard 用 H.264 720p；compact 用 H.265 720p。"""
+        cmd = [
             self.settings.ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin",
             "-progress", "pipe:1", "-nostats",
             "-user_agent", USER_AGENT, "-referer", "https://live.douyin.com/",
             "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5",
             "-rw_timeout", "20000000", "-fflags", "+genpts",
-            "-i", url, "-c", "copy", "-f", "mpegts", str(out_path),
+            "-i", url,
         ]
+        if quality == "compact":
+            cmd += ["-vf", SCALE_FILTER, "-c:v", "hevc_videotoolbox",
+                    "-b:v", "450k", "-maxrate", "450k", "-bufsize", "900k", "-allow_sw", "1",
+                    "-c:a", "copy"]
+        elif quality == "standard":
+            cmd += ["-vf", SCALE_FILTER, "-c:v", "libx264", "-preset", "veryfast",
+                    "-crf", "24", "-pix_fmt", "yuv420p", "-c:a", "copy"]
+        else:
+            cmd += ["-c", "copy"]
+        return cmd + ["-f", "mpegts", str(out_path)]
 
     async def start(self, streamer: dict, room: RoomInfo, *, stop_at: datetime | None = None) -> RecordingSession:
         if self.sessions.get(streamer["id"]) is not None:
@@ -342,6 +376,10 @@ class RecorderManager:
         session = RecordingSession(self, row_id, streamer, room, stop_at)
         self.sessions[streamer["id"]] = session
         log.info("开始录制：%s 《%s》", streamer["nickname"], room.title)
+        if self.chat_capture is not None:
+            session.chat_task = await self.chat_capture.begin(
+                row_id, streamer.get("id"), streamer["web_rid"], session
+            )
         if self.settings.get("notify"):
             await notify(streamer["nickname"], f"开播了，开始录制：{room.title}")
         return session
@@ -360,7 +398,7 @@ class RecorderManager:
             except Exception:
                 log.exception("停止录制失败")
 
-    async def remux(self, parts: list[Part], target: Path) -> bool:
+    async def remux(self, parts: list[Part], target: Path, quality: str = "original") -> bool:
         """无损转封装成一个文件；多个分片用 concat 合并。失败时保留原始分片。"""
         target.parent.mkdir(parents=True, exist_ok=True)
         list_file = target.with_suffix(".txt")
@@ -371,8 +409,10 @@ class RecorderManager:
             list_file.write_text("".join(f"file '{p.path}'\n" for p in parts), encoding="utf-8")
             inputs = ["-f", "concat", "-safe", "0", "-i", str(list_file)]
         extra = ["-movflags", "+faststart"] if target.suffix == ".mp4" else []
+        # Apple 系播放器要求 HEVC 在 MP4 里用 hvc1 标签，否则 QuickTime 打不开
+        tag = ["-tag:v", "hvc1"] if quality == "compact" and target.suffix == ".mp4" else []
         cmd = [self.settings.ffmpeg, "-hide_banner", "-loglevel", "error", "-y", *inputs,
-               "-c", "copy", *extra, str(target)]
+               "-c", "copy", *tag, *extra, str(target)]
         proc = await asyncio.create_subprocess_exec(
             *cmd, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE, env=self.env()
         )

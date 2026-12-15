@@ -40,6 +40,8 @@ def test_defaults_are_returned_and_persisted(settings, tmp_path):
     "changes",
     [
         {"record_format": "avi"},
+        {"video_quality": "4k"},
+        {"video_quality": "compact", "record_format": "flv"},
         {"proxy_mode": "custom"},
         {"proxy_mode": "vpn"},
         {"poll_interval_sec": 5},
@@ -63,6 +65,13 @@ def test_custom_proxy_requires_url_and_other_modes_clear_it(settings):
     settings.update({"proxy_mode": "direct"})
     assert settings.get("proxy_url") == ""
     assert set(settings.all()) == set(DEFAULT_SETTINGS)
+
+
+def test_video_quality_defaults_and_switch(settings):
+    assert settings.get("video_quality") == "standard"
+    for quality in ("original", "compact", "standard"):
+        settings.update({"video_quality": quality})
+        assert settings.get("video_quality") == quality
 
 
 def test_find_ffmpeg(settings):

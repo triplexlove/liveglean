@@ -217,6 +217,9 @@ function cardHTML(s) {
     : st.live_status === "live"
       ? `<button class="btn btn-sm btn-live" data-action="record">${icon("radio")} 立即录制</button>`
       : "";
+  const watchLive = st.live_status === "live"
+    ? `<button class="btn btn-sm" data-action="live">${icon("play")} 实时看</button>`
+    : "";
 
   return `
     <article class="card ${rec ? "is-recording" : ""} ${s.enabled ? "" : "is-off"}" data-id="${s.id}">
@@ -239,6 +242,7 @@ function cardHTML(s) {
       </div>
       <div class="card-foot">
         ${primary}
+        ${watchLive}
         <button class="btn btn-sm" data-action="schedule">${icon("clock")} 定时</button>
         <button class="btn btn-sm btn-ghost" data-action="check" title="立即检测开播状态">${icon("refresh")} 检测</button>
         <span class="spacer"></span>
@@ -276,6 +280,19 @@ const STATUS_PILL = {
 
 function recRowHTML(r) {
   const live = state.streamers.find((s) => s.recording?.id === r.id)?.recording;
+  const aiStatus = r.ai_status || "none";
+  let aiAction = "";
+  if (r.status !== "recording") {
+    if (["queued", "transcribing", "analyzing"].includes(aiStatus)) {
+      aiAction = '<span class="pill pill-ai">AI 分析中</span>';
+    } else if (aiStatus === "completed") {
+      aiAction = `<button class="btn btn-sm" data-action="ai-report">AI 笔记</button>`;
+    } else if (aiStatus === "failed") {
+      aiAction = `<button class="btn btn-sm btn-ghost" data-action="ai-analyze" title="${esc(r.ai_error || "")}">AI 重试</button>`;
+    } else {
+      aiAction = `<button class="btn btn-sm btn-ghost" data-action="ai-analyze">AI 笔记</button>`;
+    }
+  }
   const duration = live ? `<span data-elapsed="${live.elapsed_sec}">${fmtDuration(live.elapsed_sec)}</span>` : `<span>${fmtDuration(r.duration_sec)}</span>`;
   return `
     <div class="rec-row ${r.status === "recording" ? "is-recording" : ""}" data-id="${r.id}">
@@ -287,9 +304,11 @@ function recRowHTML(r) {
           ${duration}
           <span>${fmtBytes(live ? live.size_bytes : r.size_bytes)}</span>
           ${r.error ? `<span class="warn" title="${esc(r.error)}">${esc(r.error)}</span>` : ""}
+          ${r.ai_status === "failed" && r.ai_error ? `<span class="warn" title="${esc(r.ai_error)}">AI：${esc(r.ai_error)}</span>` : ""}
         </div>
       </div>
       <div class="rec-actions">
+        ${aiAction}
         ${r.url ? `<button class="btn btn-sm" data-action="play">${icon("play")} 播放</button>` : ""}
         ${r.file_exists ? `<button class="icon-btn" data-action="copy-path" title="复制文件路径" aria-label="复制文件路径">${icon("copy")}</button>` : ""}
         ${r.status !== "recording" ? `<button class="icon-btn is-danger" data-action="delete-rec" title="删除" aria-label="删除">${icon("trash")}</button>` : ""}
@@ -345,7 +364,10 @@ function toast(message, type = "info") {
 
 const scheduleDialog = $("#schedule-dialog");
 const settingsDialog = $("#settings-dialog");
+const liveDialog = $("#live-dialog");
 const playerDialog = $("#player-dialog");
+const aiDialog = $("#ai-dialog");
+const knowledgeDialog = $("#knowledge-dialog");
 const confirmDialog = $("#confirm-dialog");
 
 document.querySelectorAll("[data-close]").forEach((btn) =>
@@ -448,6 +470,8 @@ $("#streamers").addEventListener("click", async (e) => {
       await reload();
       toast(`开始录制「${s.nickname}」`, "success");
     });
+  } else if (action === "live") {
+    openLive(s);
   } else if (action === "stop") {
     await withSpinner(btn, async () => {
       await api(`/api/streamers/${id}/record`, { method: "DELETE" });
@@ -616,6 +640,17 @@ $("#recordings").addEventListener("click", async (e) => {
   const action = btn.dataset.action;
   if (action === "play") {
     openPlayer(rec);
+  } else if (action === "ai-report") {
+    openAiReport(id);
+  } else if (action === "ai-analyze") {
+    try {
+      await api(`/api/recordings/${id}/analyze`, { method: "POST" });
+      state.lastRecordings = "";
+      await refreshAll();
+      toast("已加入 AI 分析队列", "success");
+    } catch (err) {
+      toast(err.message, "error");
+    }
   } else if (action === "copy-path") {
     await copyText(rec.file_path, "路径已复制");
   } else if (action === "delete-rec") {
@@ -663,12 +698,17 @@ async function copyText(text, doneMessage) {
 
 /* ---------- 播放器 ---------- */
 
-function openPlayer(rec) {
+function openPlayer(rec, startAt = 0) {
   $("#player-title").textContent = rec.title || "未命名直播";
   $("#player-sub").textContent = `${rec.streamer_name || "手动录制"} · ${fmtDate(rec.started_at)} · ${fmtDuration(rec.duration_sec)} · ${fmtBytes(rec.size_bytes)}`;
   $("#player-path").textContent = rec.file_path || "";
   const video = $("#player-video");
   video.src = rec.url;
+  if (startAt > 0) {
+    video.addEventListener("loadedmetadata", () => {
+      try { video.currentTime = startAt; } catch {}
+    }, { once: true });
+  }
   playerDialog.showModal();
   video.play().catch(() => {});
 }
@@ -682,6 +722,94 @@ playerDialog.addEventListener("close", () => {
 
 $("#player-copy").addEventListener("click", () => copyText($("#player-path").textContent, "路径已复制"));
 
+/* ---------- 实时预览 ---------- */
+
+let liveStreamer = null;
+let livePlayer = null;
+let liveRetryTimer = null;
+
+function setLiveState(text, isError = false) {
+  const el = $("#live-state");
+  el.textContent = text;
+  el.classList.toggle("is-error", isError);
+}
+
+function destroyLivePlayer() {
+  clearTimeout(liveRetryTimer);
+  liveRetryTimer = null;
+  if (livePlayer) {
+    try {
+      livePlayer.pause();
+      livePlayer.unload();
+      livePlayer.detachMediaElement();
+      livePlayer.destroy();
+    } catch {}
+    livePlayer = null;
+  }
+  const video = $("#live-video");
+  video.pause();
+  video.removeAttribute("src");
+  video.load();
+}
+
+function scheduleLiveRetry(s) {
+  clearTimeout(liveRetryTimer);
+  liveRetryTimer = setTimeout(() => {
+    if (liveDialog.open && liveStreamer && liveStreamer.id === s.id) startLiveStream(s, true);
+  }, 2500);
+}
+
+function startLiveStream(s, isRetry = false) {
+  destroyLivePlayer();
+  const video = $("#live-video");
+  if (!window.mpegts || !mpegts.getFeatureList().mseLivePlayback) {
+    setLiveState("当前环境不支持实时播放", true);
+    return;
+  }
+  setLiveState(isRetry ? "重新连接中…" : "连接中…");
+  const url = `/api/streamers/${s.id}/live.flv?t=${Date.now()}`;
+  const player = mpegts.createPlayer(
+    { type: "flv", isLive: true, url },
+    {
+      enableWorker: false,
+      lazyLoad: false,
+      liveBufferLatencyChasing: true,
+      liveBufferLatencyMaxLatency: 5,
+      liveBufferLatencyMinRemain: 1,
+    }
+  );
+  livePlayer = player;
+  player.attachMediaElement(video);
+  player.on(mpegts.Events.ERROR, () => {
+    if (!liveDialog.open) return;
+    setLiveState("连接中断，正在重试…", true);
+    scheduleLiveRetry(s);
+  });
+  player.on(mpegts.Events.MEDIA_INFO, () => {
+    if (liveDialog.open) setLiveState("实时播放中");
+  });
+  player.load();
+  const playing = player.play();
+  if (playing && playing.catch) playing.catch(() => setLiveState("点击画面开始播放"));
+}
+
+function openLive(s) {
+  liveStreamer = s;
+  $("#live-title").textContent = `${s.nickname}${s.state?.title ? ` · ${s.state.title}` : ""}`;
+  liveDialog.showModal();
+  startLiveStream(s);
+}
+
+liveDialog.addEventListener("close", () => {
+  liveStreamer = null;
+  destroyLivePlayer();
+});
+
+$("#live-video").addEventListener("click", () => {
+  const video = $("#live-video");
+  if (video.paused) video.play().then(() => setLiveState("实时播放中")).catch(() => {});
+});
+
 /* ---------- 设置 ---------- */
 
 async function openSettings() {
@@ -693,11 +821,12 @@ async function openSettings() {
     return;
   }
   const form = $("#settings-form");
-  for (const key of ["output_dir", "record_format", "poll_interval_sec", "stall_timeout_sec", "min_free_gb", "proxy_mode", "proxy_url"]) {
+  for (const key of ["output_dir", "record_format", "video_quality", "poll_interval_sec", "stall_timeout_sec", "min_free_gb", "proxy_mode", "proxy_url", "ai_base_url", "ai_model", "ai_api_key"]) {
     form.elements[key].value = info[key] ?? "";
   }
-  form.elements.notify.checked = !!info.notify;
-  form.elements.keep_original.checked = !!info.keep_original;
+  for (const key of ["notify", "keep_original", "ai_enabled", "ai_auto_analyze", "ai_chat_capture"]) {
+    form.elements[key].checked = !!info[key];
+  }
   $("#settings-env").innerHTML = [
     info.ffmpeg_ok
       ? `${icon("check")} ffmpeg 可用`
@@ -716,6 +845,7 @@ $("#settings-form").addEventListener("submit", async (e) => {
   const body = {
     output_dir: f.output_dir.value.trim(),
     record_format: f.record_format.value,
+    video_quality: f.video_quality.value,
     poll_interval_sec: Number(f.poll_interval_sec.value),
     stall_timeout_sec: Number(f.stall_timeout_sec.value),
     min_free_gb: Number(f.min_free_gb.value),
@@ -723,6 +853,12 @@ $("#settings-form").addEventListener("submit", async (e) => {
     proxy_url: f.proxy_url.value.trim(),
     notify: f.notify.checked,
     keep_original: f.keep_original.checked,
+    ai_enabled: f.ai_enabled.checked,
+    ai_auto_analyze: f.ai_auto_analyze.checked,
+    ai_chat_capture: f.ai_chat_capture.checked,
+    ai_base_url: f.ai_base_url.value.trim(),
+    ai_model: f.ai_model.value.trim(),
+    ai_api_key: f.ai_api_key.value.trim(),
   };
   try {
     await api("/api/settings", { method: "PUT", body });
@@ -731,6 +867,186 @@ $("#settings-form").addEventListener("submit", async (e) => {
   } catch (err) {
     toast(err.message, "error");
   }
+});
+
+/* ---------- AI 学习笔记 ---------- */
+
+let aiCurrent = null;
+
+function pillForQa(status) {
+  if (status === "answered") return '<span class="pill pill-answered">已回答</span>';
+  if (status === "partial") return '<span class="pill pill-partial">部分回答</span>';
+  return '<span class="pill pill-unanswered">未回答</span>';
+}
+
+function seekButton(sec, label) {
+  if (!sec) return "";
+  return `<button type="button" class="ts-btn" data-seek="${Number(sec)}" title="跳到录像 ${fmtDuration(sec)}">${label || fmtDuration(sec)}</button>`;
+}
+
+function renderAiReport(rec, data) {
+  aiCurrent = { rec, data };
+  const title = rec?.title || "AI 学习笔记";
+  $("#ai-title").textContent = "AI 学习笔记";
+  $("#ai-sub").textContent = rec
+    ? `${rec.streamer_name || "手动录制"} · ${rec.title || "未命名直播"} · ${fmtDate(rec.started_at)}`
+    : "";
+  const body = $("#ai-body");
+  const report = data.report;
+  if (data.status !== "completed" || !report) {
+    const messages = {
+      queued: "已排队，等待分析…",
+      transcribing: "正在把语音转成文字…",
+      analyzing: "正在生成学习笔记和问答…",
+      failed: `分析失败：${data.error || "未知错误"}`,
+      none: "这段录像还没有分析，点「AI 笔记」开始分析。",
+    };
+    body.innerHTML = `<div class="ai-empty">${esc(messages[data.status] || "还没有分析结果")}</div>`;
+    $("#ai-copy").disabled = true;
+    return;
+  }
+  $("#ai-copy").disabled = false;
+  const parts = [];
+  if (report.summary) {
+    parts.push(`<section class="ai-section"><div class="ai-label">一句话总结</div><p class="ai-summary">${esc(report.summary)}</p></section>`);
+  }
+  if (report.topics?.length) {
+    parts.push(`<section class="ai-section"><div class="ai-label">主题</div><div class="ai-topics">${report.topics.map((t) => `<span class="ai-topic">${esc(t)}</span>`).join("")}</div></section>`);
+  }
+  if (report.key_points?.length) {
+    parts.push(`<section class="ai-section"><div class="ai-label">核心知识点</div><ul class="ai-kp">${report.key_points.map((k) => `<li><span class="kp-text">${esc(k.text)}</span>${k.at ? seekButton(k.at) : ""}</li>`).join("")}</ul></section>`);
+  }
+  const qa = report.qa || [];
+  if (qa.length) {
+    const items = qa.map((q) => {
+      const askers = (q.askers || []).join("、");
+      const meta = [];
+      if (q.asked_at) meta.push(`<span>提问 ${fmtDuration(q.asked_at)} ${seekButton(q.asked_at)}</span>`);
+      if (askers) meta.push(`<span>来自 ${esc(askers)}</span>`);
+      if (q.status !== "unanswered" && q.answered_at) meta.push(`<span>回答 ${fmtDuration(q.answered_at)} ${seekButton(q.answered_at)}</span>`);
+      if (q.status !== "unanswered" && q.confidence) meta.push(`<span>置信度 ${Math.round(q.confidence * 100)}%</span>`);
+      if (q.status !== "unanswered" && q.verified === false) meta.push(`<span>原话待核对</span>`);
+      return `<div class="qa-item">
+        <div class="qa-q">${pillForQa(q.status)}<span class="q-text">${esc(q.question)}</span></div>
+        ${meta.length ? `<div class="qa-meta">${meta.join("")}</div>` : ""}
+        ${q.answer ? `<div class="qa-answer">${esc(q.answer)}</div>` : ""}
+        ${q.answer_quote ? `<blockquote class="qa-quote">${esc(q.answer_quote)}</blockquote>` : ""}
+      </div>`;
+    }).join("");
+    parts.push(`<section class="ai-section"><div class="ai-label">观众问答（${qa.length}）</div><div class="qa-list">${items}</div></section>`);
+  } else {
+    parts.push('<section class="ai-section"><div class="ai-label">观众问答</div><div class="ai-empty">这场没有识别到观众问题</div></section>');
+  }
+  const unanswered = qa.filter((q) => q.status === "unanswered");
+  if (unanswered.length) {
+    parts.push(`<section class="ai-section"><div class="ai-label">没有回答的问题（${unanswered.length}）</div><ul class="ai-unanswered">${unanswered.map((q) => `<li>${esc(q.question)}</li>`).join("")}</ul></section>`);
+  }
+  body.innerHTML = parts.join("");
+}
+
+function aiMarkdown() {
+  if (!aiCurrent?.data?.report || !aiCurrent.rec) return "";
+  const { rec, data } = aiCurrent;
+  const r = data.report;
+  const lines = [`# ${rec.title || "直播笔记"}`, "", `${rec.streamer_name || ""} · ${rec.started_at || ""}`, ""];
+  if (r.summary) lines.push(`> ${r.summary}`, "");
+  if (r.topics?.length) lines.push(`**主题**：${r.topics.join("、")}`, "");
+  if (r.key_points?.length) {
+    lines.push("## 核心知识点", "");
+    for (const k of r.key_points) lines.push(`- ${k.at ? `[${fmtDuration(k.at)}] ` : ""}${k.text}`);
+    lines.push("");
+  }
+  if (r.qa?.length) {
+    lines.push("## 观众问答", "");
+    for (const q of r.qa) {
+      const status = q.status === "answered" ? "已回答" : q.status === "partial" ? "部分回答" : "未回答";
+      lines.push(`### ${q.question}（${status}）`, "");
+      if (q.asked_at) lines.push(`- 提问时间：${fmtDuration(q.asked_at)}${q.askers?.length ? `（${q.askers.join("、")}）` : ""}`);
+      if (q.answered_at) lines.push(`- 回答时间：${fmtDuration(q.answered_at)}`);
+      if (q.answer) lines.push(`- 回答：${q.answer}`);
+      if (q.answer_quote) lines.push(`  > ${q.answer_quote}`);
+      lines.push("");
+    }
+  }
+  return lines.join("\n");
+}
+
+async function openAiReport(id) {
+  try {
+    const data = await api(`/api/recordings/${id}/ai`);
+    const rec = state.recordings.find((r) => r.id === id);
+    renderAiReport(rec, data);
+    aiDialog.showModal();
+  } catch (err) {
+    toast(err.message, "error");
+  }
+}
+
+$("#ai-copy").addEventListener("click", () => copyText(aiMarkdown(), "Markdown 已复制"));
+$("#ai-reanalyze").addEventListener("click", async () => {
+  if (!aiCurrent?.rec) return;
+  try {
+    await api(`/api/recordings/${aiCurrent.rec.id}/analyze`, { method: "POST" });
+    aiDialog.close();
+    state.lastRecordings = "";
+    await refreshAll();
+    toast("已重新加入 AI 分析队列", "success");
+  } catch (err) {
+    toast(err.message, "error");
+  }
+});
+$("#ai-body").addEventListener("click", (e) => {
+  const btn = e.target.closest("[data-seek]");
+  if (!btn || !aiCurrent?.rec) return;
+  aiDialog.close();
+  openPlayer(aiCurrent.rec, Number(btn.dataset.seek) || 0);
+});
+
+/* ---------- 知识库 ---------- */
+
+let knowledgeTimer = null;
+
+function renderKnowledge(groups) {
+  const box = $("#knowledge-list");
+  if (!groups.length) {
+    box.innerHTML = '<div class="k-empty">还没有问答记录。录完一场直播并生成 AI 笔记后，会自动汇总到这里。</div>';
+    return;
+  }
+  box.innerHTML = groups.map((g) => {
+    const sources = (g.sources || []).map((s) => `<button type="button" class="k-source" data-rec="${s.recording_id}">${esc(s.streamer_name || "")} ${fmtDate(s.started_at)}</button>`).join("");
+    return `<div class="k-item">
+      <div class="k-head"><div class="k-q">${esc(g.question)}</div><span class="k-count">出现 ${g.count} 次</span>${pillForQa(g.status)}</div>
+      ${g.answer ? `<div class="k-answer">${esc(g.answer)}</div>` : ""}
+      ${g.answer_quote ? `<blockquote class="qa-quote">${esc(g.answer_quote)}</blockquote>` : ""}
+      ${sources ? `<div class="k-sources">${sources}</div>` : ""}
+    </div>`;
+  }).join("");
+}
+
+async function loadKnowledge(query) {
+  try {
+    const groups = await api(`/api/knowledge?q=${encodeURIComponent(query || "")}`);
+    renderKnowledge(groups);
+  } catch (err) {
+    toast(err.message, "error");
+  }
+}
+
+$("#open-knowledge").addEventListener("click", () => {
+  $("#knowledge-query").value = "";
+  knowledgeDialog.showModal();
+  loadKnowledge("");
+});
+$("#knowledge-query").addEventListener("input", (e) => {
+  clearTimeout(knowledgeTimer);
+  knowledgeTimer = setTimeout(() => loadKnowledge(e.target.value.trim()), 250);
+});
+$("#knowledge-list").addEventListener("click", (e) => {
+  const btn = e.target.closest("[data-rec]");
+  if (!btn) return;
+  const id = Number(btn.dataset.rec);
+  knowledgeDialog.close();
+  openAiReport(id);
 });
 
 /* ---------- 主题 ---------- */

@@ -1,6 +1,6 @@
 import json
 
-from app.douyin.room import extract_room, pick_stream_url, _unescape_js
+from app.douyin.room import RoomInfo, extract_room, pick_stream_url, preview_stream_url, _unescape_js
 
 OWNER = {"nickname": "李老师", "sec_uid": "MS4wLjABAAAAabcdefghijklmnopqrstuv"}
 
@@ -71,3 +71,12 @@ def test_pick_stream_url_falls_back_to_hls_then_none():
     url, _ = pick_stream_url({"stream_url": {"hls_pull_url_map": {"SD1": "http://cdn/sd/index.m3u8"}}})
     assert url == "http://cdn/sd/index.m3u8"
     assert pick_stream_url({"stream_url": {}})[0] is None
+
+
+def test_preview_prefers_low_bitrate_then_falls_back():
+    room = RoomInfo(web_rid="1", stream_url="http://best.flv",
+                    stream_urls={"flv": {"FULL_HD1": "http://fhd.flv", "SD1": "http://sd.flv"}, "hls": {}})
+    assert preview_stream_url(room) == "http://sd.flv"
+    fallback = RoomInfo(web_rid="1", stream_url="http://best.flv",
+                        stream_urls={"flv": {"FULL_HD1": "http://fhd.flv"}, "hls": {}})
+    assert preview_stream_url(fallback) == "http://best.flv"

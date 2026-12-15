@@ -184,6 +184,15 @@ def pick_stream_url(room: dict) -> tuple[str | None, dict]:
     return None, {"flv": flv, "hls": hls}
 
 
+def preview_stream_url(room: RoomInfo) -> str | None:
+    """实时预览优先用低码率档，省带宽也不和录制抢带宽；没有低档再用当前选中的流。"""
+    flv = room.stream_urls.get("flv") or {}
+    for quality in ("SD1", "SD2", "LD1"):
+        if flv.get(quality):
+            return flv[quality]
+    return room.stream_url or (next(iter(flv.values()), None) if flv else None)
+
+
 async def fetch_room(client: DouyinClient, web_rid: str) -> RoomInfo:
     resp = await client.get(ROOM_URL.format(rid=web_rid), headers={"Referer": "https://live.douyin.com/"})
     html = resp.text

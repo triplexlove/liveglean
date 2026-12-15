@@ -68,6 +68,8 @@ final class Launcher {
         env["DOUYIN_RECORDER_HOME"] = homeURL.path
         env["DOUYIN_RECORDER_RECORDINGS"] = moviesURL.path
         env["DOUYIN_RECORDER_FFMPEG"] = ffmpegURL.path
+        env["DOUYIN_SPEECH_HELPER"] = resourcesURL.appendingPathComponent("speech_transcribe").path
+        env["DOUYIN_LIVE_BINARY"] = resourcesURL.appendingPathComponent("douyinLive").path
         return env
     }
 
@@ -180,7 +182,8 @@ final class Launcher {
     private func agentPlist(port: Int) -> String {
         let env = environment
         let keys = ["HOME", "PATH", "LANG", "PYTHONUNBUFFERED", "PYTHONDONTWRITEBYTECODE", "PYTHONPATH",
-                    "DOUYIN_RECORDER_HOME", "DOUYIN_RECORDER_RECORDINGS", "DOUYIN_RECORDER_FFMPEG"]
+                    "DOUYIN_RECORDER_HOME", "DOUYIN_RECORDER_RECORDINGS", "DOUYIN_RECORDER_FFMPEG",
+                    "DOUYIN_SPEECH_HELPER", "DOUYIN_LIVE_BINARY"]
         let envXML = keys.map { key in
             "    <key>\(key)</key><string>\(xmlEscape(env[key] ?? ""))</string>"
         }.joined(separator: "\n")
