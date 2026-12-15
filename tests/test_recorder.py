@@ -26,6 +26,7 @@ def test_original_copies_stream_without_reencoding(manager):
 
 def test_standard_encodes_h264_720p30(manager):
     mgr, _ = manager
+    assert "force_divisible_by=2" in SCALE_FILTER  # 1088x1920 这类源缩放后可能是 720x1271，libx264 要求偶数
     cmd = mgr.ffmpeg_cmd("http://example/a.flv", Path("/tmp/a.ts"), "standard")
     assert cmd_of(cmd, "-c:v") == "libx264"
     assert cmd_of(cmd, "-preset") == "veryfast"

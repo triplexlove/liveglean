@@ -11,6 +11,7 @@ import re
 import shutil
 import tempfile
 import time
+from datetime import datetime
 from pathlib import Path
 
 import httpx
@@ -266,12 +267,12 @@ class AnalysisManager:
             path = Path(rec.get("file_path") or "")
             if not rec.get("file_path") or not path.exists():
                 raise AnalysisError("录像文件不存在")
-            self.db.set_ai_status(rid, "transcribing")
-            transcript = await self._transcribe(path)
+            self.db.set_ai_status(rid, "transcribing", progress=2, stage="提取音频…")
+            transcript = await self._transcribe(path, rid)
             self.db.save_transcript(
                 rid, transcript["engine"], "zh", transcript["duration"], transcript["segments"]
             )
-            self.db.set_ai_status(rid, "analyzing")
+            self.db.set_ai_status(rid, "analyzing", progress=50, stage="正在生成学习笔记和问答…")
             chat = self.db.list_chat_messages(rid)
             prompt = build_prompt(rec, transcript["segments"], chat)
             obj, usage = await self._call_llm(prompt)
@@ -280,15 +281,82 @@ class AnalysisManager:
                 rid, rec.get("streamer_id"), report["summary"], report["topics"], report["key_points"],
                 str(self.settings.get("ai_model") or ""), transcript["engine"], usage, report["qa"],
             )
-            self.db.set_ai_status(rid, "completed")
+            self.db.set_ai_status(rid, "completed", progress=100, stage="完成")
             log.info("AI 分析完成：录像 #%s，问答 %s 条，转写 %s 段", rid, len(report["qa"]), len(transcript["segments"]))
         except asyncio.CancelledError:
             raise
         except Exception as e:
             log.warning("AI 分析失败：录像 #%s：%s", rid, e)
-            self.db.set_ai_status(rid, "failed", str(e)[:800])
+            self.db.set_ai_status(rid, "failed", str(e)[:800], stage="分析失败")
 
-    async def _transcribe(self, video_path: Path) -> dict:
+    async def ask(self, recording_id: int, question: str) -> dict:
+        """向一场已经转写好的录屏提问，回答只引用该场转写并附带时间戳。"""
+        question = (question or "").strip()
+        if not question:
+            raise AnalysisError("问题不能为空")
+        rec = self.db.get_recording(recording_id)
+        if rec is None:
+            raise AnalysisError("录像记录不存在")
+        transcript = self.db.get_transcript(recording_id)
+        if not transcript or not transcript.get("segments"):
+            raise AnalysisError("这场录像还没有转写内容，请先完成 AI 笔记")
+        segments = transcript["segments"]
+        transcript_text = "\n".join(
+            f"[T{s.get('start', 0):.0f}-{s.get('end', 0):.0f}] {str(s.get('text') or '').strip()}"
+            for s in segments if str(s.get("text") or "").strip()
+        )
+        report = self.db.get_ai_report(recording_id) or {}
+        prompt = f"""你是学习助手，只能根据下面这场直播录屏的口播转写回答用户问题，不能补充转写之外的知识。
+
+录屏标题：{rec.get('title') or '未命名直播'}
+录屏摘要：{report.get('summary') or '（无）'}
+
+【口播转写（T 为秒）】
+{transcript_text}
+
+【用户问题】
+{question}
+
+要求：
+1. 只依据上面的转写回答；找不到依据就明确说没有找到，不要编造。
+2. 回答后给出 citations，每个引用包含 start、end（秒）和 quote（从转写中摘录的原话，不要改写）。
+3. start/end 要对应引用原话所在的大致时间范围，便于点击跳到录像。
+4. 只输出一个 JSON 对象，不要 markdown，不要解释：
+{{"answer": "回答内容", "citations": [{{"start": 0, "end": 0, "quote": "转写原话"}}], "confidence": 0.0, "found": true}}
+如果转写里没有答案，found 为 false，citations 为空数组。"""
+        obj, _usage = await self._call_llm(prompt)
+        answer = str(obj.get("answer") or "").strip()
+        found_raw = obj.get("found")
+        if isinstance(found_raw, str):
+            found = found_raw.strip().lower() not in ("false", "0", "no", "否")
+        else:
+            found = bool(found_raw) if found_raw is not None else bool(answer)
+        if not answer:
+            answer = "这场录屏里没有找到相关内容" if not found else "（没有返回答案）"
+        transcript_norm = _normalize_for_match("".join(str(s.get("text") or "") for s in segments))
+        citations: list[dict] = []
+        if found:
+            for c in obj.get("citations") or []:
+                if not isinstance(c, dict):
+                    continue
+                quote = str(c.get("quote") or "").strip()
+                if not quote:
+                    continue
+                start = max(0.0, _num(c.get("start")))
+                end = max(start, _num(c.get("end")))
+                citations.append({
+                    "start": start, "end": end, "quote": quote,
+                    "verified": _normalize_for_match(quote) in transcript_norm,
+                })
+        confidence = max(0.0, min(1.0, _num(obj.get("confidence"), 0.5)))
+        qid = self.db.save_recording_question(recording_id, question, answer, citations, confidence, found)
+        return {
+            "id": qid, "recording_id": recording_id, "question": question, "answer": answer,
+            "citations": citations, "confidence": confidence, "found": found,
+            "created_at": datetime.now().isoformat(timespec="seconds"),
+        }
+
+    async def _transcribe(self, video_path: Path, recording_id: int) -> dict:
         helper = find_speech_helper()
         if not helper or not Path(helper).exists():
             raise AnalysisError("找不到 Apple 语音转写助手（需要 macOS 26+ 和完整 App）")
@@ -306,15 +374,45 @@ class AnalysisManager:
             _, err = await proc.communicate()
             if proc.returncode != 0 or not audio.exists():
                 raise AnalysisError(f"提取音频失败：{err.decode('utf-8', 'replace')[-300:]}")
+            self.db.set_ai_progress(recording_id, 8, "正在转写语音…")
             proc = await asyncio.create_subprocess_exec(
                 helper, str(audio), str(out),
                 stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
             )
+
+            async def pump_progress() -> None:
+                assert proc.stdout is not None
+                async for raw in proc.stdout:
+                    line = raw.decode("utf-8", "replace").strip()
+                    if not line.startswith("PROGRESS "):
+                        continue
+                    parts = line.split()
+                    if len(parts) < 3:
+                        continue
+                    try:
+                        done, total = float(parts[1]), float(parts[2])
+                    except ValueError:
+                        continue
+                    frac = min(1.0, done / total) if total > 0 else 0.0
+                    self.db.set_ai_progress(
+                        recording_id, 10 + int(40 * frac), f"正在转写语音… {int(frac * 100)}%"
+                    )
+
+            async def read_stderr() -> bytes:
+                assert proc.stderr is not None
+                return await proc.stderr.read()
+
+            stdout_task = asyncio.create_task(pump_progress())
+            stderr_task = asyncio.create_task(read_stderr())
             try:
-                _, err = await asyncio.wait_for(proc.communicate(), 1800)
+                await asyncio.wait_for(proc.wait(), 1800)
+                await asyncio.gather(stdout_task, stderr_task)
             except asyncio.TimeoutError:
                 proc.kill()
+                stdout_task.cancel()
+                stderr_task.cancel()
                 raise AnalysisError("语音转写超时")
+            err = stderr_task.result()
             if proc.returncode != 0 or not out.exists():
                 raise AnalysisError(f"语音转写失败：{err.decode('utf-8', 'replace')[-300:]}")
             try:

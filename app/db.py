@@ -41,7 +41,9 @@ CREATE TABLE IF NOT EXISTS recordings (
     size_bytes    INTEGER NOT NULL DEFAULT 0,
     duration_sec  REAL NOT NULL DEFAULT 0,
     ai_status     TEXT NOT NULL DEFAULT 'none',  -- none | queued | transcribing | analyzing | completed | failed
-    ai_error      TEXT
+    ai_error      TEXT,
+    ai_progress   INTEGER NOT NULL DEFAULT 0,
+    ai_stage      TEXT NOT NULL DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS streamer_state (
     streamer_id    INTEGER PRIMARY KEY REFERENCES streamers(id) ON DELETE CASCADE,
@@ -105,6 +107,29 @@ CREATE TABLE IF NOT EXISTS qa_pairs (
 );
 CREATE INDEX IF NOT EXISTS idx_qa_recording ON qa_pairs(recording_id);
 CREATE INDEX IF NOT EXISTS idx_qa_key ON qa_pairs(question_key);
+CREATE TABLE IF NOT EXISTS video_comments (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    aweme_id    TEXT NOT NULL,
+    cid         TEXT NOT NULL UNIQUE,
+    nickname    TEXT NOT NULL DEFAULT '',
+    text        TEXT NOT NULL DEFAULT '',
+    digg_count  INTEGER NOT NULL DEFAULT 0,
+    ip_label    TEXT NOT NULL DEFAULT '',
+    create_time INTEGER NOT NULL DEFAULT 0,
+    created_at  TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_video_comments_aweme ON video_comments(aweme_id);
+CREATE TABLE IF NOT EXISTS recording_questions (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    recording_id INTEGER NOT NULL REFERENCES recordings(id) ON DELETE CASCADE,
+    question     TEXT NOT NULL,
+    answer       TEXT NOT NULL DEFAULT '',
+    citations    TEXT NOT NULL DEFAULT '[]',
+    confidence   REAL NOT NULL DEFAULT 0,
+    found        INTEGER NOT NULL DEFAULT 1,
+    created_at   TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_recording_questions_recording ON recording_questions(recording_id);
 """
 
 _COLUMNS: dict[str, set[str]] = {}
@@ -131,6 +156,8 @@ class Database:
             "recordings": {
                 "ai_status": "TEXT NOT NULL DEFAULT 'none'",
                 "ai_error": "TEXT",
+                "ai_progress": "INTEGER NOT NULL DEFAULT 0",
+                "ai_stage": "TEXT NOT NULL DEFAULT ''",
             }
         }
         for table, cols in additions.items():
@@ -369,17 +396,33 @@ class Database:
         with self._conn() as conn:
             conn.execute("DELETE FROM chat_messages WHERE recording_id = ?", (recording_id,))
 
-    def set_ai_status(self, recording_id: int, status: str, error: str | None = None) -> None:
+    def set_ai_status(self, recording_id: int, status: str, error: str | None = None,
+                      progress: int | None = None, stage: str | None = None) -> None:
+        fields = ["ai_status = ?", "ai_error = ?"]
+        params: list = [status, error]
+        if progress is not None:
+            fields.append("ai_progress = ?")
+            params.append(max(0, min(100, int(progress))))
+        if stage is not None:
+            fields.append("ai_stage = ?")
+            params.append(stage)
+        params.append(recording_id)
         with self._conn() as conn:
-            conn.execute(
-                "UPDATE recordings SET ai_status = ?, ai_error = ? WHERE id = ?",
-                (status, error, recording_id),
-            )
+            conn.execute(f"UPDATE recordings SET {', '.join(fields)} WHERE id = ?", params)
+
+    def set_ai_progress(self, recording_id: int, progress: int, stage: str | None = None) -> None:
+        with self._conn() as conn:
+            if stage is None:
+                conn.execute("UPDATE recordings SET ai_progress = ? WHERE id = ?",
+                             (max(0, min(100, int(progress))), recording_id))
+            else:
+                conn.execute("UPDATE recordings SET ai_progress = ?, ai_stage = ? WHERE id = ?",
+                             (max(0, min(100, int(progress))), stage, recording_id))
 
     def queue_ai(self, recording_id: int) -> bool:
         with self._conn() as conn:
             cur = conn.execute(
-                "UPDATE recordings SET ai_status = 'queued', ai_error = NULL "
+                "UPDATE recordings SET ai_status = 'queued', ai_error = NULL, ai_progress = 0, ai_stage = '排队中' "
                 "WHERE id = ? AND status != 'recording' AND file_path IS NOT NULL",
                 (recording_id,),
             )
@@ -396,7 +439,8 @@ class Database:
         """服务重启后，把上次没跑完的分析重新排队。"""
         with self._conn() as conn:
             cur = conn.execute(
-                "UPDATE recordings SET ai_status = 'queued' WHERE ai_status IN ('transcribing', 'analyzing')"
+                "UPDATE recordings SET ai_status = 'queued', ai_progress = 0, ai_stage = '排队中' "
+                "WHERE ai_status IN ('transcribing', 'analyzing')"
             )
             return cur.rowcount
 
@@ -484,5 +528,71 @@ class Database:
                 item["askers"] = json.loads(item.get("askers") or "[]")
             except ValueError:
                 item["askers"] = []
+            out.append(item)
+        return out
+
+
+    # ---------- 视频作品评论 ----------
+
+    def save_video_comments(self, aweme_id: str, comments: list[dict]) -> int:
+        now = datetime.now().isoformat(timespec="seconds")
+        added = 0
+        with self._conn() as conn:
+            for c in comments:
+                cid = str(c.get("cid") or "").strip()
+                text = str(c.get("text") or "").strip()
+                if not cid or not text:
+                    continue
+                cur = conn.execute(
+                    "INSERT OR IGNORE INTO video_comments "
+                    "(aweme_id, cid, nickname, text, digg_count, ip_label, create_time, created_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        str(aweme_id), cid, str(c.get("nickname") or "").strip(), text,
+                        int(c.get("digg_count") or 0), str(c.get("ip_label") or "").strip(),
+                        int(c.get("create_time") or 0), now,
+                    ),
+                )
+                added += cur.rowcount
+        return added
+
+    def list_video_comments(self, query: str = "", limit: int = 500) -> list[dict]:
+        like = f"%{query.strip()}%"
+        with self._conn() as conn:
+            rows = conn.execute(
+                "SELECT * FROM video_comments WHERE (? = '' OR text LIKE ? OR nickname LIKE ? OR aweme_id LIKE ?) "
+                "ORDER BY aweme_id DESC, digg_count DESC, id DESC LIMIT ?",
+                (query.strip(), like, like, like, limit),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+
+    # ---------- 向录屏提问 ----------
+
+    def save_recording_question(self, recording_id: int, question: str, answer: str,
+                                citations: list, confidence: float, found: bool) -> int:
+        now = datetime.now().isoformat(timespec="seconds")
+        with self._conn() as conn:
+            cur = conn.execute(
+                "INSERT INTO recording_questions (recording_id, question, answer, citations, confidence, found, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (recording_id, question, answer, json.dumps(citations or [], ensure_ascii=False),
+                 float(confidence or 0), 1 if found else 0, now),
+            )
+            return int(cur.lastrowid)
+
+    def list_recording_questions(self, recording_id: int) -> list[dict]:
+        with self._conn() as conn:
+            rows = conn.execute(
+                "SELECT * FROM recording_questions WHERE recording_id = ? ORDER BY id DESC", (recording_id,)
+            ).fetchall()
+        out = []
+        for row in rows:
+            item = dict(row)
+            try:
+                item["citations"] = json.loads(item.get("citations") or "[]")
+            except ValueError:
+                item["citations"] = []
+            item["found"] = bool(item.get("found"))
             out.append(item)
         return out

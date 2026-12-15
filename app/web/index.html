@@ -173,6 +173,14 @@
         <p id="ai-sub"></p>
       </header>
       <div id="ai-body" class="ai-body"></div>
+      <div class="ai-ask" id="ai-ask-box" style="display:none">
+        <div class="ai-label">向这场录屏提问</div>
+        <form class="ai-ask-form" id="ai-ask-form" autocomplete="off">
+          <input class="input" id="ai-ask-input" placeholder="例如：主播回答过关于…的问题吗？" maxlength="500" required>
+          <button class="btn btn-primary" id="ai-ask-btn" type="submit">提问</button>
+        </form>
+        <div class="ai-ask-list" id="ai-ask-list"></div>
+      </div>
       <footer class="dialog-foot">
         <button class="btn btn-ghost" id="ai-copy" type="button">复制 Markdown</button>
         <button class="btn btn-ghost" id="ai-reanalyze" type="button">重新分析</button>
@@ -187,23 +195,44 @@
         <h3>问答知识库</h3>
         <p>把各场直播里的观众问题和回答汇总在一起，重复问题会自动合并。</p>
       </header>
-      <input class="input" id="knowledge-query" placeholder="搜索问题或回答…" spellcheck="false" autocomplete="off">
+      <div class="segmented" id="knowledge-tabs">
+        <button type="button" data-ktab="qa" class="is-active">直播问答</button>
+        <button type="button" data-ktab="video">视频评论</button>
+      </div>
+      <input class="input" id="knowledge-query" placeholder="搜索问题、回答或评论…" spellcheck="false" autocomplete="off">
       <div id="knowledge-list" class="knowledge-list"></div>
+      <div id="video-panel" class="video-panel" style="display:none">
+        <div class="video-import">
+          <input class="input" id="video-url" placeholder="粘贴抖音视频链接或视频 ID" spellcheck="false" autocomplete="off">
+          <button class="btn btn-primary" id="video-fetch" type="button">导入评论</button>
+        </div>
+        <p class="hint">免登录采集视频的热门评论（目前每个视频约前 10 条）；自动拉取主播全部作品后续支持。</p>
+        <div id="video-list" class="video-list"></div>
+      </div>
       <footer class="dialog-foot">
         <button class="btn btn-primary" data-close type="button">关闭</button>
       </footer>
     </div>
   </dialog>
 
-  <dialog class="dialog" id="live-dialog">
-    <div class="dialog-card player-card">
-      <video id="live-video" controls playsinline></video>
-      <div class="player-meta">
-        <div class="title" id="live-title"></div>
-        <div class="sub">实时预览 · 比直播延迟约几秒</div>
+  <dialog class="dialog live-dialog" id="live-dialog">
+    <div class="dialog-card player-card live-card" id="live-card">
+      <div class="live-stage" id="live-stage">
+        <video id="live-video" playsinline></video>
+        <div class="live-overlay" id="live-overlay">
+          <div class="live-pulse" aria-hidden="true"><span class="live-pulse-ring"></span><span class="live-pulse-core"></span></div>
+          <div class="live-overlay-title" id="live-overlay-title">正在连接直播…</div>
+          <div class="live-overlay-sub" id="live-overlay-sub">正在获取实时画面，请稍候</div>
+        </div>
+        <div class="live-badge"><i></i>LIVE</div>
+        <button class="live-close" id="live-close" type="button" aria-label="关闭实时预览" title="关闭">✕</button>
       </div>
-      <div class="player-toolbar">
-        <span class="hint" id="live-state">连接中…</span>
+      <div class="player-meta live-meta">
+        <div class="title" id="live-title"></div>
+        <div class="sub">实时预览 · 延迟约几秒</div>
+      </div>
+      <div class="player-toolbar live-toolbar">
+        <span class="live-status"><span class="live-status-dot"></span><span id="live-state">连接中…</span></span>
         <span class="spacer"></span>
         <button class="btn btn-sm btn-ghost" data-close type="button">关闭</button>
       </div>

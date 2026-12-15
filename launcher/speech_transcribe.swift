@@ -28,6 +28,7 @@ struct SpeechTranscribe {
         }
         let audioURL = URL(fileURLWithPath: args[1])
         let outURL = URL(fileURLWithPath: args[2])
+        setvbuf(stdout, nil, _IONBF, 0)
         do {
             let file = try AVAudioFile(forReading: audioURL)
             let duration = Double(file.length) / file.processingFormat.sampleRate
@@ -43,13 +44,18 @@ struct SpeechTranscribe {
             for try await result in transcriber.results {
                 let text = String(result.text.characters).trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !text.isEmpty else { continue }
+                let end = CMTimeGetSeconds(result.range.end)
                 segments.append(
                     Segment(
                         start: CMTimeGetSeconds(result.range.start),
-                        end: CMTimeGetSeconds(result.range.end),
+                        end: end,
                         text: text
                     )
                 )
+                if duration > 0 {
+                    let line = String(format: "PROGRESS %.2f %.2f\n", end, duration)
+                    FileHandle.standardOutput.write(line.data(using: .utf8)!)
+                }
             }
             try? await analyzer.finalizeAndFinishThroughEndOfInput()
             let data = try JSONEncoder().encode(Output(engine: "apple-speech", duration: duration, segments: segments))

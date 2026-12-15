@@ -14,6 +14,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from . import __version__
+from .ai_analysis import AnalysisError
 from .douyin.client import USER_AGENT
 from .douyin.errors import DouyinError
 from .douyin.resolve import resolve_target
@@ -21,6 +22,7 @@ from .douyin.room import ROOM_URL, fetch_room, preview_stream_url
 from .runtime import Runtime
 from .scheduler import StreamerState
 from .util import describe_windows, parse_hhmm, windows_from_rows
+from .video_comments import fetch_video_comments, resolve_aweme_id
 
 WEB_DIR = Path(__file__).resolve().parent / "web"
 MEDIA_TYPES = {".mp4": "video/mp4", ".ts": "video/mp2t", ".flv": "video/x-flv"}
@@ -46,6 +48,14 @@ class StreamerUpdate(BaseModel):
 
 class SchedulesIn(BaseModel):
     schedules: list[ScheduleIn]
+
+
+class VideoCommentIn(BaseModel):
+    url: str
+
+
+class AskIn(BaseModel):
+    question: str = Field(min_length=1, max_length=500)
 
 
 def normalize_schedules(items: list[ScheduleIn]) -> list[dict]:
@@ -100,6 +110,7 @@ def create_app(rt: Runtime) -> FastAPI:
             "last_error": st.last_error,
             "in_window": st.in_window,
             "auto_paused": bool(st.skip_room_id and st.skip_room_id == st.room_id),
+            "auto_paused_reason": st.skip_reason if st.skip_room_id and st.skip_room_id == st.room_id else None,
             "next_check_at": st.next_check_at.isoformat(timespec="seconds") if st.next_check_at.year > 1 else None,
             "next_window_start": st.next_window_start.isoformat(timespec="minutes") if st.next_window_start else None,
         }
@@ -175,7 +186,8 @@ def create_app(rt: Runtime) -> FastAPI:
         )
         rt.db.replace_schedules(streamer_id, schedules)
         rt.scheduler.reload()
-        await rt.scheduler.check(get_streamer(streamer_id))  # 立刻查一次，开播的话界面马上能看出来
+        await rt.scheduler.check(get_streamer(streamer_id), auto_start=False)  # 只查状态，不顺手开录
+        rt.scheduler.mark_added(streamer_id)  # 刚添加时当前这场直播不自动录，留给用户决定
         return streamer_payload(get_streamer(streamer_id))
 
     @app.patch("/api/streamers/{streamer_id}")
@@ -211,7 +223,7 @@ def create_app(rt: Runtime) -> FastAPI:
 
     @app.post("/api/streamers/{streamer_id}/check")
     async def check_streamer(streamer_id: int):
-        await rt.scheduler.check(get_streamer(streamer_id))
+        await rt.scheduler.check(get_streamer(streamer_id), auto_start=False)
         return streamer_payload(get_streamer(streamer_id))
 
     @app.post("/api/streamers/{streamer_id}/record")
@@ -303,13 +315,27 @@ def create_app(rt: Runtime) -> FastAPI:
         return {
             "status": rec.get("ai_status") or "none",
             "error": rec.get("ai_error"),
+            "progress": int(rec.get("ai_progress") or 0),
+            "stage": rec.get("ai_stage") or "",
             "report": report,
             "transcript": {
                 "engine": transcript.get("engine"),
                 "duration_sec": transcript.get("duration_sec"),
                 "segment_count": len(transcript.get("segments") or []),
             } if transcript else None,
+            "questions": rt.db.list_recording_questions(recording_id),
         }
+
+    @app.post("/api/recordings/{recording_id}/ask")
+    async def ask_recording(recording_id: int, body: AskIn):
+        if rt.db.get_recording(recording_id) is None:
+            raise HTTPException(404, "录像记录不存在")
+        try:
+            return await rt.analysis.ask(recording_id, body.question)
+        except AnalysisError as e:
+            raise HTTPException(400, str(e)) from e
+        except Exception as e:
+            raise HTTPException(502, f"提问失败：{e}") from e
 
     @app.post("/api/recordings/{recording_id}/analyze")
     async def analyze_recording(recording_id: int):
@@ -364,6 +390,23 @@ def create_app(rt: Runtime) -> FastAPI:
                 })
         result = sorted(groups.values(), key=lambda x: (-x["count"], x["latest_at"]))
         return result[:200]
+
+    @app.post("/api/video-comments/fetch")
+    async def fetch_video_comments_endpoint(body: VideoCommentIn):
+        try:
+            aweme_id = await resolve_aweme_id(rt.client, body.url)
+        except ValueError as e:
+            raise HTTPException(400, str(e)) from e
+        try:
+            comments = await fetch_video_comments(rt.client, aweme_id)
+        except ValueError as e:
+            raise HTTPException(502, str(e)) from e
+        added = rt.db.save_video_comments(aweme_id, comments)
+        return {"aweme_id": aweme_id, "fetched": len(comments), "added": added}
+
+    @app.get("/api/video-comments")
+    async def list_video_comments(q: str = ""):
+        return rt.db.list_video_comments(q, limit=500)
 
     @app.delete("/api/recordings/{recording_id}")
     async def delete_recording(recording_id: int, delete_file: bool = False):

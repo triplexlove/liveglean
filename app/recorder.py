@@ -29,7 +29,7 @@ REMUX_TIMEOUT_SEC = 1800
 SCALE_FILTER = (
     "scale=w='if(gt(iw,ih),min(1280,iw),min(720,iw))':"
     "h='if(gt(iw,ih),min(720,ih),min(1280,ih))':"
-    "force_original_aspect_ratio=decrease,fps=30"
+    "force_original_aspect_ratio=decrease:force_divisible_by=2,fps=30"
 )
 
 
@@ -229,6 +229,11 @@ class RecordingSession:
         return None
 
     def _last_error_text(self) -> str:
+        # ffmpeg 最后一行经常是笼统的 muxer 报错，优先返回更具体的错误行
+        keywords = ("error", "invalid", "not divisible", "failed", "could not", "no such", "unsupported", "unknown")
+        for line in reversed(self._recent_errors):
+            if any(k in line.lower() for k in keywords):
+                return line[:200]
         return self._recent_errors[-1][:200] if self._recent_errors else "未知错误"
 
     async def _supervise(self, room: RoomInfo) -> None:

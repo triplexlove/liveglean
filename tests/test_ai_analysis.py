@@ -90,10 +90,16 @@ def test_db_ai_report_queue_and_knowledge(tmp_path):
                               started_at="2026-01-01T00:00:00")
     db.update_recording(rid, status="stopped", file_path="/tmp/x.mp4", duration_sec=60)
     assert db.queue_ai(rid) is True
-    assert db.next_queued_ai()["id"] == rid
-    db.set_ai_status(rid, "analyzing")
+    queued = db.next_queued_ai()
+    assert queued["id"] == rid and queued["ai_progress"] == 0 and queued["ai_stage"] == "排队中"
+    db.set_ai_status(rid, "transcribing", progress=10, stage="正在转写语音…")
+    db.set_ai_progress(rid, 33, "正在转写语音… 50%")
+    rec = db.get_recording(rid)
+    assert rec["ai_status"] == "transcribing" and rec["ai_progress"] == 33 and rec["ai_stage"].endswith("50%")
+    db.set_ai_status(rid, "analyzing", progress=50, stage="正在生成学习笔记和问答…")
     assert db.reset_interrupted_ai() == 1
-    assert db.get_recording(rid)["ai_status"] == "queued"
+    rec = db.get_recording(rid)
+    assert rec["ai_status"] == "queued" and rec["ai_progress"] == 0 and rec["ai_stage"] == "排队中"
     db.save_transcript(rid, "apple-speech", "zh", 60, [{"start": 0, "end": 1, "text": "你好"}])
     assert db.get_transcript(rid)["segments"][0]["text"] == "你好"
     db.save_ai_report(rid, None, "摘要", ["主题"], [{"text": "知识点", "at": 1}], "model", "apple-speech", {},
@@ -114,3 +120,13 @@ def test_ai_settings_validation(tmp_path):
     for bad in ({"ai_base_url": "ftp://x"}, {"ai_transcribe_engine": "whisper"}):
         with pytest.raises(ValueError):
             settings.update(bad)
+
+
+def test_recording_questions_roundtrip(tmp_path):
+    db = Database(tmp_path / "app.db")
+    rid = db.create_recording(streamer_id=None, streamer_name="主播", room_id="1", title="标题",
+                              started_at="2026-01-01T00:00:00")
+    qid = db.save_recording_question(rid, "要焯水吗？", "不用焯水。", [{"start": 12, "end": 18, "quote": "不用焯水", "verified": True}], 0.9, True)
+    rows = db.list_recording_questions(rid)
+    assert rows[0]["id"] == qid and rows[0]["found"] is True
+    assert rows[0]["citations"][0]["quote"] == "不用焯水"

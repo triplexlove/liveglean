@@ -128,11 +128,12 @@ async function refreshAll() {
 let pollTimer = null;
 function schedulePoll() {
   clearTimeout(pollTimer);
-  const active = state.streamers.some((s) => s.recording);
+  const active = state.streamers.some((s) => s.recording)
+    || state.recordings.some((r) => AI_RUNNING.includes(r.ai_status));
   pollTimer = setTimeout(async () => {
     await refreshAll();
     schedulePoll();
-  }, active ? 5000 : 15000);
+  }, active ? 3000 : 15000);
 }
 
 /* ---------- 渲染：顶部摘要 ---------- */
@@ -203,10 +204,12 @@ function cardHTML(s) {
   }
 
   const notices = [];
-  if (st.auto_paused) {
+  if (st.auto_paused && st.auto_paused_reason !== "added") {
     notices.push(
       `<div class="notice">${icon("alert")}<span>已手动停止，这一场不再自动录制</span><span class="spacer"></span><button class="btn btn-sm" data-action="resume">恢复</button></div>`
     );
+  } else if (st.auto_paused && st.auto_paused_reason === "added") {
+    notices.push(`<div class="notice">${icon("alert")}<span>本场直播未自动开始录制；需要录制请点「立即录制」</span></div>`);
   }
   if (st.last_error) {
     notices.push(`<div class="notice is-error">${icon("alert")}<span>${esc(st.last_error)}</span></div>`);
@@ -278,13 +281,32 @@ const STATUS_PILL = {
   failed: '<span class="pill pill-error">失败</span>',
 };
 
+const AI_RUNNING = ["queued", "transcribing", "analyzing"];
+const AI_STAGE_DEFAULT = { queued: "排队中", transcribing: "正在转写语音…", analyzing: "正在生成学习笔记和问答…" };
+
+function aiIndeterminate(status, progress) {
+  return status === "queued" || status === "analyzing" || (status === "transcribing" && !Number(progress));
+}
+
+function aiBarHTML(status, progress) {
+  const pct = Math.max(0, Math.min(100, Number(progress) || 0));
+  const ind = aiIndeterminate(status, progress);
+  return `<div class="ai-bar ${ind ? "is-indeterminate" : ""}"><div class="ai-bar-fill" style="width:${ind ? 40 : pct}%"></div></div>`;
+}
+
 function recRowHTML(r) {
   const live = state.streamers.find((s) => s.recording?.id === r.id)?.recording;
   const aiStatus = r.ai_status || "none";
+  const aiRunning = AI_RUNNING.includes(aiStatus);
+  const aiStage = r.ai_stage || AI_STAGE_DEFAULT[aiStatus] || "";
+  const aiPct = Math.max(0, Math.min(100, Number(r.ai_progress) || 0));
+  const progressBlock = aiRunning
+    ? `<div class="ai-progress-line">${aiBarHTML(aiStatus, r.ai_progress)}<span>${esc(aiStage)}${aiIndeterminate(aiStatus, r.ai_progress) ? "" : ` ${aiPct}%`}</span></div>`
+    : "";
   let aiAction = "";
   if (r.status !== "recording") {
     if (["queued", "transcribing", "analyzing"].includes(aiStatus)) {
-      aiAction = '<span class="pill pill-ai">AI 分析中</span>';
+      aiAction = `<button class="btn btn-sm btn-ghost" data-action="ai-report">AI 分析中</button>`;
     } else if (aiStatus === "completed") {
       aiAction = `<button class="btn btn-sm" data-action="ai-report">AI 笔记</button>`;
     } else if (aiStatus === "failed") {
@@ -306,6 +328,7 @@ function recRowHTML(r) {
           ${r.error ? `<span class="warn" title="${esc(r.error)}">${esc(r.error)}</span>` : ""}
           ${r.ai_status === "failed" && r.ai_error ? `<span class="warn" title="${esc(r.ai_error)}">AI：${esc(r.ai_error)}</span>` : ""}
         </div>
+        ${progressBlock}
       </div>
       <div class="rec-actions">
         ${aiAction}
@@ -370,9 +393,24 @@ const aiDialog = $("#ai-dialog");
 const knowledgeDialog = $("#knowledge-dialog");
 const confirmDialog = $("#confirm-dialog");
 
+function closeDialog(dialog) {
+  if (!dialog || !dialog.open || dialog.classList.contains("is-closing")) return;
+  dialog.classList.add("is-closing");
+  setTimeout(() => {
+    dialog.classList.remove("is-closing");
+    if (dialog.open) dialog.close();
+  }, 140);
+}
+
 document.querySelectorAll("[data-close]").forEach((btn) =>
-  btn.addEventListener("click", () => btn.closest("dialog").close())
+  btn.addEventListener("click", () => closeDialog(btn.closest("dialog")))
 );
+document.addEventListener("cancel", (e) => {
+  if (e.target instanceof HTMLDialogElement) {
+    e.preventDefault();
+    closeDialog(e.target);
+  }
+}, true);
 
 let confirmResolve = null;
 function confirmDialogAsk({ title, message, ok = "删除", extra = "" }) {
@@ -609,7 +647,7 @@ $("#schedule-form").addEventListener("submit", async (e) => {
   btn.disabled = true;
   try {
     await api(`/api/streamers/${scheduleTarget.id}/schedules`, { method: "PUT", body: { schedules: scheduleDraft } });
-    scheduleDialog.close();
+    closeDialog(scheduleDialog);
     state.lastStreamers = "";
     await refreshAll();
     toast("定时已保存", "success");
@@ -734,6 +772,18 @@ function setLiveState(text, isError = false) {
   el.classList.toggle("is-error", isError);
 }
 
+function setLiveOverlay(title, sub, isError = false) {
+  $("#live-overlay-title").textContent = title;
+  $("#live-overlay-sub").textContent = sub;
+  $("#live-card").classList.toggle("is-error", isError);
+}
+
+function resetLiveVisuals() {
+  const card = $("#live-card");
+  card.classList.remove("is-ready", "is-error");
+  $("#live-video").controls = false;
+}
+
 function destroyLivePlayer() {
   clearTimeout(liveRetryTimer);
   liveRetryTimer = null;
@@ -746,6 +796,7 @@ function destroyLivePlayer() {
     } catch {}
     livePlayer = null;
   }
+  resetLiveVisuals();
   const video = $("#live-video");
   video.pause();
   video.removeAttribute("src");
@@ -764,9 +815,15 @@ function startLiveStream(s, isRetry = false) {
   const video = $("#live-video");
   if (!window.mpegts || !mpegts.getFeatureList().mseLivePlayback) {
     setLiveState("当前环境不支持实时播放", true);
+    setLiveOverlay("无法播放实时预览", "当前环境不支持 MSE 播放", true);
     return;
   }
   setLiveState(isRetry ? "重新连接中…" : "连接中…");
+  setLiveOverlay(
+    isRetry ? "信号中断，正在重连…" : "正在连接直播…",
+    isRetry ? "正在重新获取直播流" : "正在获取实时画面，请稍候",
+    isRetry
+  );
   const url = `/api/streamers/${s.id}/live.flv?t=${Date.now()}`;
   const player = mpegts.createPlayer(
     { type: "flv", isLive: true, url },
@@ -782,20 +839,28 @@ function startLiveStream(s, isRetry = false) {
   player.attachMediaElement(video);
   player.on(mpegts.Events.ERROR, () => {
     if (!liveDialog.open) return;
+    resetLiveVisuals();
     setLiveState("连接中断，正在重试…", true);
+    setLiveOverlay("信号中断，正在重连…", "请稍候，马上会自动恢复", true);
     scheduleLiveRetry(s);
-  });
-  player.on(mpegts.Events.MEDIA_INFO, () => {
-    if (liveDialog.open) setLiveState("实时播放中");
   });
   player.load();
   const playing = player.play();
-  if (playing && playing.catch) playing.catch(() => setLiveState("点击画面开始播放"));
+  if (playing && playing.catch) {
+    playing.catch(() => {
+      if (!liveDialog.open) return;
+      setLiveState("点击画面开始播放");
+      setLiveOverlay("点击画面开始播放", "浏览器限制了自动播放，点一下画面即可", false);
+    });
+  }
 }
 
 function openLive(s) {
   liveStreamer = s;
   $("#live-title").textContent = `${s.nickname}${s.state?.title ? ` · ${s.state.title}` : ""}`;
+  resetLiveVisuals();
+  setLiveState("连接中…");
+  setLiveOverlay("正在连接直播…", "正在获取实时画面，请稍候");
   liveDialog.showModal();
   startLiveStream(s);
 }
@@ -805,9 +870,30 @@ liveDialog.addEventListener("close", () => {
   destroyLivePlayer();
 });
 
-$("#live-video").addEventListener("click", () => {
-  const video = $("#live-video");
-  if (video.paused) video.play().then(() => setLiveState("实时播放中")).catch(() => {});
+liveDialog.addEventListener("click", (e) => {
+  if (e.target === liveDialog) closeDialog(liveDialog);
+});
+
+$("#live-close").addEventListener("click", () => closeDialog(liveDialog));
+
+const liveVideoEl = $("#live-video");
+liveVideoEl.addEventListener("playing", () => {
+  if (!liveDialog.open) return;
+  const card = $("#live-card");
+  card.classList.add("is-ready");
+  card.classList.remove("is-error");
+  liveVideoEl.controls = true;
+  setLiveState("实时播放中");
+});
+liveVideoEl.addEventListener("waiting", () => {
+  if (liveDialog.open && $("#live-card").classList.contains("is-ready")) setLiveState("正在缓冲…");
+});
+$("#live-stage").addEventListener("click", (e) => {
+  if (e.target.closest(".live-close")) return;
+  const card = $("#live-card");
+  if (!card.classList.contains("is-ready") && liveVideoEl.paused) {
+    liveVideoEl.play().then(() => {}).catch(() => {});
+  }
 });
 
 /* ---------- 设置 ---------- */
@@ -862,7 +948,7 @@ $("#settings-form").addEventListener("submit", async (e) => {
   };
   try {
     await api("/api/settings", { method: "PUT", body });
-    settingsDialog.close();
+    closeDialog(settingsDialog);
     toast("设置已保存", "success");
   } catch (err) {
     toast(err.message, "error");
@@ -894,18 +980,33 @@ function renderAiReport(rec, data) {
   const body = $("#ai-body");
   const report = data.report;
   if (data.status !== "completed" || !report) {
+    $("#ai-ask-box").style.display = "none";
+    $("#ai-ask-list").innerHTML = "";
     const messages = {
       queued: "已排队，等待分析…",
-      transcribing: "正在把语音转成文字…",
+      transcribing: "正在转写语音…",
       analyzing: "正在生成学习笔记和问答…",
       failed: `分析失败：${data.error || "未知错误"}`,
       none: "这段录像还没有分析，点「AI 笔记」开始分析。",
     };
-    body.innerHTML = `<div class="ai-empty">${esc(messages[data.status] || "还没有分析结果")}</div>`;
+    const running = AI_RUNNING.includes(data.status);
+    if (running) {
+      const pct = Math.max(0, Math.min(100, Number(data.progress) || 0));
+      const stage = data.stage || messages[data.status] || "AI 分析中…";
+      body.innerHTML = `<div class="ai-empty ai-progress-panel">
+        <div class="ai-progress-big">${aiBarHTML(data.status, data.progress)}</div>
+        <div class="ai-stage">${esc(stage)}${aiIndeterminate(data.status, data.progress) ? "" : ` ${pct}%`}</div>
+        <p class="hint">AI 正在分析。可以关闭窗口，分析会在后台继续，完成后录像行会变成「AI 笔记」。</p>
+      </div>`;
+    } else {
+      body.innerHTML = `<div class="ai-empty">${esc(messages[data.status] || "还没有分析结果")}</div>`;
+    }
     $("#ai-copy").disabled = true;
     return;
   }
   $("#ai-copy").disabled = false;
+  $("#ai-ask-box").style.display = "";
+  renderAiQuestions(data.questions || []);
   const parts = [];
   if (report.summary) {
     parts.push(`<section class="ai-section"><div class="ai-label">一句话总结</div><p class="ai-summary">${esc(report.summary)}</p></section>`);
@@ -971,23 +1072,71 @@ function aiMarkdown() {
   return lines.join("\n");
 }
 
+let aiPollTimer = null;
+function stopAiPolling() {
+  if (aiPollTimer) clearInterval(aiPollTimer);
+  aiPollTimer = null;
+}
+
+function renderAiQuestions(list) {
+  const box = $("#ai-ask-list");
+  if (!list || !list.length) {
+    box.innerHTML = "";
+    return;
+  }
+  box.innerHTML = list.map((item) => {
+    const cites = (item.citations || []).map((c) => {
+      const start = Number(c.start) || 0;
+      const flag = c.verified === false ? '<span class="cite-flag">待核对</span>' : "";
+      return `<button type="button" class="qa-cite" data-seek="${start}">
+        <span class="cite-time">${fmtDuration(start)}</span>
+        <span class="cite-quote">${esc(c.quote || "")}</span>${flag}
+      </button>`;
+    }).join("");
+    return `<div class="ai-qa-card">
+      <div class="ai-qa-q"><span>${esc(item.question)}</span></div>
+      <div class="ai-qa-a">${esc(item.answer || "")}</div>
+      ${cites ? `<div class="ai-qa-cites">${cites}</div>` : ""}
+    </div>`;
+  }).join("");
+}
+
 async function openAiReport(id) {
   try {
     const data = await api(`/api/recordings/${id}/ai`);
     const rec = state.recordings.find((r) => r.id === id);
     renderAiReport(rec, data);
     aiDialog.showModal();
+    if (AI_RUNNING.includes(data.status)) {
+      stopAiPolling();
+      aiPollTimer = setInterval(async () => {
+        if (!aiDialog.open) { stopAiPolling(); return; }
+        try {
+          const fresh = await api(`/api/recordings/${id}/ai`);
+          renderAiReport(state.recordings.find((r) => r.id === id), fresh);
+          if (!AI_RUNNING.includes(fresh.status)) {
+            stopAiPolling();
+            state.lastRecordings = "";
+            refreshAll();
+          }
+        } catch {}
+      }, 2000);
+    }
   } catch (err) {
     toast(err.message, "error");
   }
 }
+
+aiDialog.addEventListener("close", () => {
+  stopAiPolling();
+});
 
 $("#ai-copy").addEventListener("click", () => copyText(aiMarkdown(), "Markdown 已复制"));
 $("#ai-reanalyze").addEventListener("click", async () => {
   if (!aiCurrent?.rec) return;
   try {
     await api(`/api/recordings/${aiCurrent.rec.id}/analyze`, { method: "POST" });
-    aiDialog.close();
+    closeDialog(aiDialog);
     state.lastRecordings = "";
     await refreshAll();
     toast("已重新加入 AI 分析队列", "success");
@@ -995,16 +1144,43 @@ $("#ai-reanalyze").addEventListener("click", async () => {
     toast(err.message, "error");
   }
 });
-$("#ai-body").addEventListener("click", (e) => {
+function handleAiSeek(e) {
   const btn = e.target.closest("[data-seek]");
   if (!btn || !aiCurrent?.rec) return;
   aiDialog.close();
   openPlayer(aiCurrent.rec, Number(btn.dataset.seek) || 0);
+}
+$("#ai-body").addEventListener("click", handleAiSeek);
+$("#ai-ask-list").addEventListener("click", handleAiSeek);
+$("#ai-ask-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  if (!aiCurrent?.rec) return;
+  const input = $("#ai-ask-input");
+  const question = input.value.trim();
+  if (!question) return;
+  const btn = $("#ai-ask-btn");
+  btn.disabled = true;
+  btn.textContent = "查找中…";
+  try {
+    const res = await api(`/api/recordings/${aiCurrent.rec.id}/ask`, {
+      method: "POST",
+      body: { question },
+    });
+    aiCurrent.data.questions = [res, ...(aiCurrent.data.questions || [])];
+    input.value = "";
+    renderAiQuestions(aiCurrent.data.questions);
+  } catch (err) {
+    toast(err.message, "error");
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "提问";
+  }
 });
 
 /* ---------- 知识库 ---------- */
 
 let knowledgeTimer = null;
+let knowledgeTab = "qa";
 
 function renderKnowledge(groups) {
   const box = $("#knowledge-list");
@@ -1023,19 +1199,53 @@ function renderKnowledge(groups) {
   }).join("");
 }
 
+function renderVideoComments(list) {
+  const box = $("#video-list");
+  if (!list.length) {
+    box.innerHTML = '<div class="k-empty">还没有导入视频评论。粘贴一个抖音视频链接试试。</div>';
+    return;
+  }
+  const groups = {};
+  for (const c of list) {
+    (groups[c.aweme_id] = groups[c.aweme_id] || []).push(c);
+  }
+  box.innerHTML = Object.entries(groups).map(([awemeId, comments]) => `
+    <div class="video-group">
+      <div class="video-group-head"><b>视频 ${esc(awemeId)}</b><span>${comments.length} 条评论</span></div>
+      ${comments.map((c) => `
+        <div class="video-comment">
+          <div class="vc-meta"><span>${esc(c.nickname || "观众")}</span>${c.ip_label ? `<span>${esc(c.ip_label)}</span>` : ""}${c.digg_count ? `<span>${c.digg_count} 赞</span>` : ""}</div>
+          <div class="vc-text">${esc(c.text)}</div>
+        </div>`).join("")}
+    </div>`).join("");
+}
+
 async function loadKnowledge(query) {
   try {
-    const groups = await api(`/api/knowledge?q=${encodeURIComponent(query || "")}`);
-    renderKnowledge(groups);
+    if (knowledgeTab === "qa") {
+      const groups = await api(`/api/knowledge?q=${encodeURIComponent(query || "")}`);
+      renderKnowledge(groups);
+    } else {
+      const list = await api(`/api/video-comments?q=${encodeURIComponent(query || "")}`);
+      renderVideoComments(list);
+    }
   } catch (err) {
     toast(err.message, "error");
   }
 }
 
+function setKnowledgeTab(tab) {
+  knowledgeTab = tab;
+  document.querySelectorAll("#knowledge-tabs button").forEach((b) => b.classList.toggle("is-active", b.dataset.ktab === tab));
+  $("#knowledge-list").style.display = tab === "qa" ? "" : "none";
+  $("#video-panel").style.display = tab === "video" ? "" : "none";
+  loadKnowledge($("#knowledge-query").value.trim());
+}
+
 $("#open-knowledge").addEventListener("click", () => {
   $("#knowledge-query").value = "";
+  setKnowledgeTab("qa");
   knowledgeDialog.showModal();
-  loadKnowledge("");
 });
 $("#knowledge-query").addEventListener("input", (e) => {
   clearTimeout(knowledgeTimer);
@@ -1047,6 +1257,28 @@ $("#knowledge-list").addEventListener("click", (e) => {
   const id = Number(btn.dataset.rec);
   knowledgeDialog.close();
   openAiReport(id);
+});
+$("#knowledge-tabs").addEventListener("click", (e) => {
+  const btn = e.target.closest("[data-ktab]");
+  if (btn) setKnowledgeTab(btn.dataset.ktab);
+});
+$("#video-fetch").addEventListener("click", async () => {
+  const url = $("#video-url").value.trim();
+  if (!url) return;
+  const btn = $("#video-fetch");
+  btn.disabled = true;
+  btn.textContent = "导入中…";
+  try {
+    const res = await api("/api/video-comments/fetch", { method: "POST", body: { url } });
+    $("#video-url").value = "";
+    await loadKnowledge($("#knowledge-query").value.trim());
+    toast(`已导入 ${res.fetched} 条评论（新增 ${res.added} 条）`, "success");
+  } catch (err) {
+    toast(err.message, "error");
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "导入评论";
+  }
 });
 
 /* ---------- 主题 ---------- */

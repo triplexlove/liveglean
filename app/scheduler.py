@@ -34,7 +34,8 @@ class StreamerState:
     next_window_start: datetime | None = None
     next_check_at: datetime = datetime.min
     error_streak: int = 0
-    skip_room_id: str | None = None  # 手动停止过的那一场，不再自动续录
+    skip_room_id: str | None = None  # 手动停止/刚添加时的那一场，不再自动续录
+    skip_reason: str | None = None  # manual | added
 
     def persisted(self) -> dict:
         return {
@@ -126,12 +127,12 @@ class Scheduler:
                     await self.recorders.stop(s["id"])
                 continue
             if st.in_window and now >= st.next_check_at:
-                due.append(self.check(s))
+                due.append(self.check(s, auto_start=True))
         if due:
             await asyncio.gather(*due)
 
-    async def check(self, streamer: dict) -> StreamerState:
-        """查询一次开播状态并更新状态；在时段内且开播时自动开始录制。"""
+    async def check(self, streamer: dict, *, auto_start: bool = False) -> StreamerState:
+        """查询一次开播状态并更新状态。只有 auto_start=True（调度器轮询）才会自动开始录制。"""
         st = self._states[streamer["id"]]
         interval = self.settings.get("poll_interval_sec")
         st.last_checked_at = datetime.now().isoformat(timespec="seconds")
@@ -154,10 +155,11 @@ class Scheduler:
             st.next_check_at = datetime.now() + timedelta(seconds=interval)
             if st.skip_room_id and room.room_id != st.skip_room_id:
                 st.skip_room_id = None  # 已经是新的一场，恢复自动录制
+                st.skip_reason = None
         self.db.save_state(streamer["id"], st.persisted())
         await self._fill_profile(streamer, room)
         skipped = room is not None and room.room_id == st.skip_room_id
-        if (room is not None and room.is_recordable and not skipped and st.in_window
+        if (auto_start and room is not None and room.is_recordable and not skipped and st.in_window
                 and self.recorders.get(streamer["id"]) is None):
             await self._auto_start(streamer, room)
         return st
@@ -170,6 +172,7 @@ class Scheduler:
         st = self._states.get(streamer_id)
         if st is not None:
             st.skip_room_id = session.room_id
+            st.skip_reason = "manual"
         await session.stop()
         return True
 
@@ -177,8 +180,16 @@ class Scheduler:
         """恢复自动录制，并立刻检查一次。"""
         st = self._states[streamer["id"]]
         st.skip_room_id = None
+        st.skip_reason = None
         st.next_check_at = datetime.min
-        await self.check(streamer)
+        await self.check(streamer, auto_start=True)
+
+    def mark_added(self, streamer_id: int) -> None:
+        """刚添加的主播：当前正在进行的这场直播不自动开录，等用户点「立即录制」或下一场。"""
+        st = self._states.get(streamer_id)
+        if st is not None and st.live_status == "live" and st.room_id:
+            st.skip_room_id = st.room_id
+            st.skip_reason = "added"
 
     async def _auto_start(self, streamer: dict, room: RoomInfo) -> None:
         now = datetime.now()
@@ -196,6 +207,7 @@ class Scheduler:
         room = await fetch_room(self.client, streamer["web_rid"])
         st = self._states[streamer["id"]]
         st.skip_room_id = None
+        st.skip_reason = None
         st.live_status = "live" if room.is_live else "offline"
         st.title, st.room_id, st.user_count = room.title, room.room_id, room.user_count
         st.last_checked_at = now.isoformat(timespec="seconds")
