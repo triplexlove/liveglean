@@ -2,7 +2,18 @@ import json
 
 import pytest
 
-from app.ai_analysis import AnalysisError, build_prompt, clean_chat_messages, normalize_report, parse_llm_json
+from app.ai_analysis import (
+    AnalysisError,
+    AnalysisManager,
+    build_merge_prompt,
+    build_prompt,
+    chunk_windows,
+    clean_chat_messages,
+    fallback_notes,
+    merge_qa,
+    normalize_report,
+    parse_llm_json,
+)
 from app.db import Database
 from app.settings import Settings
 
@@ -130,3 +141,86 @@ def test_recording_questions_roundtrip(tmp_path):
     rows = db.list_recording_questions(rid)
     assert rows[0]["id"] == qid and rows[0]["found"] is True
     assert rows[0]["citations"][0]["quote"] == "不用焯水"
+
+
+def test_chunk_windows_has_overlap_and_covers_duration():
+    assert chunk_windows(300) == [(0.0, 300)]
+    assert chunk_windows(900) == [(0.0, 900)]  # 15 分钟以内不分块
+    windows = chunk_windows(1800)
+    assert windows[0] == (0.0, 600.0)
+    assert windows[1] == (480.0, 1080.0)  # 重叠 120 秒
+    assert windows[-1][1] == 1800.0
+    assert all(b > a for a, b in windows)
+
+
+def test_build_prompt_chunk_scope_and_merge_prompt():
+    rec = {"title": "长直播", "duration_sec": 3600}
+    chunk = build_prompt(rec, [{"start": 0, "end": 3, "text": "你好"}], [], chunk_label="第 1/6 段（0–600 秒）")
+    assert "本次材料范围" in chunk and "第 1/6 段" in chunk
+    merge = build_merge_prompt(rec, [{"summary": "第一段讲了A", "topics": ["A"], "key_points": [{"text": "要点", "at": 12}]}])
+    assert "合并成整场" in merge and "第一段讲了A" in merge and "[12s] 要点" in merge
+
+
+def test_merge_qa_prefers_answered_and_merges_askers():
+    reports = [
+        {"qa": [{"question": "要焯水吗？", "askers": ["甲"], "asked_at": 120, "answer": "", "answer_quote": "",
+                 "answered_at": 0, "answered_at_end": 0, "status": "unanswered", "confidence": 0.9, "verified": False}]},
+        {"qa": [{"question": "要焯水吗", "askers": ["乙"], "asked_at": 115, "answer": "不用焯水", "answer_quote": "不用焯水",
+                 "answered_at": 130, "answered_at_end": 133, "status": "answered", "confidence": 0.95, "verified": True}]},
+        {"qa": [{"question": "可以放香油吗？", "askers": ["丙"], "asked_at": 200, "answer": "", "answer_quote": "",
+                 "answered_at": 0, "answered_at_end": 0, "status": "unanswered", "confidence": 0.8, "verified": False}]},
+    ]
+    merged = merge_qa(reports)
+    assert len(merged) == 2
+    brine = merged[0]
+    assert brine["question"] in ("要焯水吗？", "要焯水吗")
+    assert brine["status"] == "answered" and brine["verified"] is True
+    assert brine["askers"] == ["甲", "乙"]
+    assert brine["asked_at"] == 115
+
+
+def test_fallback_notes_dedupes_and_clamps():
+    reports = [
+        {"summary": "第一段", "topics": ["A"], "key_points": [{"text": "要点1", "at": 10}]},
+        {"summary": "第二段", "topics": ["A", "B"], "key_points": [{"text": "要点1", "at": 10}, {"text": "要点2", "at": 999}]},
+    ]
+    summary, topics, kps = fallback_notes(reports, 300)
+    assert "第一段" in summary and "第二段" in summary
+    assert topics == ["A", "B"]
+    assert [k["text"] for k in kps] == ["要点1", "要点2"]
+    assert kps[1]["at"] == 300
+
+
+def test_long_analysis_chunks_and_merges_with_fake_llm(tmp_path, monkeypatch):
+    db = Database(tmp_path / "app.db")
+    settings = Settings(db)
+    rid = db.create_recording(streamer_id=None, streamer_name="主播", room_id="1", title="长直播",
+                              started_at="2026-01-01T00:00:00")
+    # 构造 30 分钟、足够长的转写（避免触发单次分析）
+    segments = []
+    for i in range(0, 1800, 30):
+        segments.append({"start": i, "end": i + 30,
+                         "text": "这是一段较长的课程讲解内容，用来测试分块分析流程是否正常工作。" * 5})
+    assert sum(len(x["text"]) for x in segments) > 8000
+    manager = AnalysisManager(db, settings)
+    calls = []
+    async def fake_call(prompt):
+        calls.append(prompt)
+        if "合并成整场" in prompt:
+            return {"summary": "整场总结", "topics": ["整体"], "key_points": [{"text": "整体要点", "at": 0}]}, {"total_tokens": 1}
+        return {
+            "summary": "分段总结", "topics": ["分段"], "key_points": [{"text": "分段要点", "at": 30}],
+            "qa": [{"question": "这段讲了什么？", "askers": ["甲"], "asked_at": 60, "answer": "讲课程",
+                    "answer_quote": "这是一段较长的课程讲解内容", "answered_at": 90, "answered_at_end": 93,
+                    "status": "answered", "confidence": 0.9}],
+        }, {"total_tokens": 1}
+    monkeypatch.setattr(manager, "_call_llm", fake_call)
+    import asyncio
+    report, usage = asyncio.run(manager._analyze_segments(rid, {"title": "长直播", "duration_sec": 1800}, segments, [], 1800))
+    windows = chunk_windows(1800)
+    assert len(calls) == len(windows) + 1  # 每个时间窗一次 + 最后一次汇总
+    assert any("本次材料范围" in c and "第 1/" in c for c in calls)
+    assert report["summary"] == "整场总结" and report["topics"] == ["整体"]
+    assert len(report["qa"]) == 1 and report["qa"][0]["question"] == "这段讲了什么？"
+    rec = db.get_recording(rid)
+    assert rec["ai_progress"] >= 92  # 分块进度推进到汇总阶段

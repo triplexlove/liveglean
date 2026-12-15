@@ -28,6 +28,12 @@ _SPAM_WORDS = (
 )
 _EMOJI_ONLY = re.compile(r"^(?:\[[^\]]+\]|[\U0001F000-\U0001FAFF\u2600-\u27BF\uFE0F\s])+$")
 
+# 长录像分块：10 分钟一段、2 分钟重叠，避免问题在段边界漏掉回答
+SINGLE_PASS_MAX_SEC = 900.0  # 15 分钟以内直接一次分析
+SINGLE_PASS_MAX_CHARS = 8000
+CHUNK_SECONDS = 600.0
+CHUNK_OVERLAP_SEC = 120.0
+
 
 class AnalysisError(Exception):
     pass
@@ -75,7 +81,7 @@ def _ts(seconds: float) -> str:
     return f"{seconds:.0f}"
 
 
-def build_prompt(recording: dict, segments: list[dict], chat_messages: list[dict]) -> str:
+def build_prompt(recording: dict, segments: list[dict], chat_messages: list[dict], chunk_label: str = "") -> str:
     title = recording.get("title") or "未命名直播"
     transcript_lines = [
         f"[T{s.get('start', 0):.0f}-{s.get('end', 0):.0f}] {str(s.get('text') or '').strip()}"
@@ -93,10 +99,14 @@ def build_prompt(recording: dict, segments: list[dict], chat_messages: list[dict
     else:
         chat_text = "（本场没有采集到有效弹幕。不要编造观众问题；qa 可以为空数组，把重点放在学习笔记上。）"
 
+    scope_note = (
+        f"\n本次材料范围：{chunk_label}。只整理这一段的内容，时间戳仍使用全片绝对秒数。\n"
+        if chunk_label else ""
+    )
     return f"""你是直播学习助手。请根据下面的直播口播转写（T 开头，单位秒）和弹幕（C 开头，单位秒），整理学习笔记和观众问答。
 
 直播标题：{title}
-直播时长：约 {float(recording.get('duration_sec') or 0):.0f} 秒
+直播时长：约 {float(recording.get('duration_sec') or 0):.0f} 秒{scope_note}
 
 【口播转写】
 {transcript_text}
@@ -129,6 +139,109 @@ def build_prompt(recording: dict, segments: list[dict], chat_messages: list[dict
   "unanswered": ["没有回答的问题"]
 }}
 status 只能是 answered、partial、unanswered；confidence 是 0~1 的小数。"""
+
+
+def chunk_windows(duration: float) -> list[tuple[float, float]]:
+    """把长录像切成带重叠的时间窗，返回 [(start, end), ...]。"""
+    if duration <= SINGLE_PASS_MAX_SEC or duration <= 0:
+        return [(0.0, max(0.0, duration))]
+    windows: list[tuple[float, float]] = []
+    step = CHUNK_SECONDS - CHUNK_OVERLAP_SEC
+    start = 0.0
+    while start < duration:
+        end = min(duration, start + CHUNK_SECONDS)
+        windows.append((start, end))
+        if end >= duration:
+            break
+        start += step
+    return windows
+
+
+def build_merge_prompt(recording: dict, chunk_reports: list[dict]) -> str:
+    title = recording.get("title") or "未命名直播"
+    sections = []
+    for i, rep in enumerate(chunk_reports, 1):
+        kps = "；".join(
+            f"[{int(float(k.get('at') or 0))}s] {k.get('text')}"
+            for k in (rep.get("key_points") or []) if isinstance(k, dict)
+        )
+        sections.append(
+            f"第{i}段摘要：{rep.get('summary') or '（无）'}\n"
+            f"第{i}段主题：{'、'.join(rep.get('topics') or []) or '（无）'}\n"
+            f"第{i}段知识点：{kps or '（无）'}"
+        )
+    return f"""你是直播学习助手。下面是一场长直播分段分析后的摘要和知识点（时间戳是整场录屏的绝对秒数）。
+请把它们合并成整场的最终学习笔记。
+
+直播标题：{title}
+直播时长：约 {float(recording.get('duration_sec') or 0):.0f} 秒
+
+{chr(10).join(sections)}
+
+要求：
+1. summary 是整场直播的一句话总结（不超过 150 字）。
+2. topics 是整场主题（5~10 个）。
+3. key_points 是整场核心知识点（5~10 条），每条 {{"text": "...", "at": 绝对秒数}}；合并重复内容，保留重要时间点。
+4. 只输出一个 JSON 对象，不要 markdown，不要解释：
+{{"summary": "...", "topics": ["..."], "key_points": [{{"text": "...", "at": 0}}]}}"""
+
+
+def merge_qa(reports: list[dict]) -> list[dict]:
+    """合并各分块的 QA：同一问题合并提问者，回答状态优先取 answered > partial > unanswered。"""
+    rank = {"unanswered": 0, "partial": 1, "answered": 2}
+    merged: dict[str, dict] = {}
+    order: list[str] = []
+    for rep in reports:
+        for q in rep.get("qa") or []:
+            key = normalize_question(str(q.get("question") or ""))
+            if not key:
+                continue
+            askers = [str(x) for x in (q.get("askers") or []) if str(x).strip()]
+            if key not in merged:
+                item = dict(q)
+                item["askers"] = list(dict.fromkeys(askers))
+                merged[key] = item
+                order.append(key)
+                continue
+            cur = merged[key]
+            cur["askers"] = list(dict.fromkeys([*(cur.get("askers") or []), *askers]))
+            if q.get("asked_at") and (not cur.get("asked_at") or float(q["asked_at"]) < float(cur["asked_at"])):
+                cur["asked_at"] = q["asked_at"]
+            new_key = (rank.get(q.get("status"), 0), bool(q.get("verified")), float(q.get("confidence") or 0))
+            old_key = (rank.get(cur.get("status"), 0), bool(cur.get("verified")), float(cur.get("confidence") or 0))
+            if new_key > old_key:
+                kept_askers, kept_asked = cur["askers"], cur.get("asked_at") or 0
+                cur.update(q)
+                cur["askers"] = kept_askers
+                cur["asked_at"] = kept_asked
+    out = [merged[k] for k in order]
+    out.sort(key=lambda x: (x.get("asked_at") if x.get("asked_at") else 1e12, x.get("question") or ""))
+    return out
+
+
+def fallback_notes(reports: list[dict], duration: float) -> tuple[str, list[str], list[dict]]:
+    """汇总模型失败时的兜底：直接用分段摘要和去重后的知识点拼出整场笔记。"""
+    summaries = [str(r.get("summary") or "").strip() for r in reports if str(r.get("summary") or "").strip()]
+    summary = "；".join(summaries)
+    if len(summary) > 300:
+        summary = summary[:300] + "…"
+    topics: list[str] = []
+    key_points: list[dict] = []
+    seen_kp: set[str] = set()
+    for rep in reports:
+        for t in rep.get("topics") or []:
+            if str(t).strip() and str(t).strip() not in topics:
+                topics.append(str(t).strip())
+        for k in rep.get("key_points") or []:
+            if not isinstance(k, dict):
+                continue
+            text = str(k.get("text") or "").strip()
+            if not text or text in seen_kp:
+                continue
+            seen_kp.add(text)
+            at = max(0.0, min(duration, _num(k.get("at")))) if duration else _num(k.get("at"))
+            key_points.append({"text": text, "at": at})
+    return summary or "（没有生成摘要）", topics[:12], key_points[:12]
 
 
 def parse_llm_json(content: str) -> dict:
@@ -272,11 +385,10 @@ class AnalysisManager:
             self.db.save_transcript(
                 rid, transcript["engine"], "zh", transcript["duration"], transcript["segments"]
             )
+            duration = float(rec.get("duration_sec") or transcript["duration"] or 0)
             self.db.set_ai_status(rid, "analyzing", progress=50, stage="正在生成学习笔记和问答…")
             chat = self.db.list_chat_messages(rid)
-            prompt = build_prompt(rec, transcript["segments"], chat)
-            obj, usage = await self._call_llm(prompt)
-            report = normalize_report(obj, transcript["segments"], float(rec.get("duration_sec") or transcript["duration"]))
+            report, usage = await self._analyze_segments(rid, rec, transcript["segments"], chat, duration)
             self.db.save_ai_report(
                 rid, rec.get("streamer_id"), report["summary"], report["topics"], report["key_points"],
                 str(self.settings.get("ai_model") or ""), transcript["engine"], usage, report["qa"],
@@ -288,6 +400,54 @@ class AnalysisManager:
         except Exception as e:
             log.warning("AI 分析失败：录像 #%s：%s", rid, e)
             self.db.set_ai_status(rid, "failed", str(e)[:800], stage="分析失败")
+
+    async def _analyze_segments(self, rid: int, rec: dict, segments: list[dict],
+                                 chat: list[dict], duration: float) -> tuple[dict, dict]:
+        """短录像一次分析；长录像按时间窗分块抽取 QA/要点，再汇总整场笔记。"""
+        chars = sum(len(str(s.get("text") or "")) for s in segments)
+        if duration <= SINGLE_PASS_MAX_SEC or chars <= SINGLE_PASS_MAX_CHARS:
+            prompt = build_prompt(rec, segments, chat)
+            obj, usage = await self._call_llm(prompt)
+            return normalize_report(obj, segments, duration), usage
+
+        windows = chunk_windows(duration)
+        total = len(windows)
+        chunk_reports: list[dict] = []
+        last_usage: dict = {}
+        log.info("长录像分块分析：录像 #%s，%d 段，共 %d 个时间窗", rid, len(segments), total)
+        for idx, (start, end) in enumerate(windows):
+            chunk_segments = [
+                s for s in segments
+                if float(s.get("end") or 0) > start and float(s.get("start") or 0) < end
+            ]
+            if not chunk_segments:
+                continue
+            chunk_chat = [m for m in chat if start <= float(m.get("t_sec") or 0) < end]
+            self.db.set_ai_status(rid, "analyzing", progress=50 + int(38 * idx / total),
+                                  stage=f"正在分析第 {idx + 1}/{total} 段…")
+            label = f"第 {idx + 1}/{total} 段（{start:.0f}–{end:.0f} 秒）"
+            prompt = build_prompt(rec, chunk_segments, chunk_chat, chunk_label=label)
+            obj, usage = await self._call_llm(prompt)
+            last_usage = usage or last_usage
+            chunk_reports.append(normalize_report(obj, chunk_segments, duration))
+            self.db.set_ai_status(rid, "analyzing", progress=50 + int(38 * (idx + 1) / total),
+                                  stage=f"已分析 {idx + 1}/{total} 段")
+        if not chunk_reports:
+            raise AnalysisError("没有可分析的口播内容")
+        self.db.set_ai_status(rid, "analyzing", progress=92, stage="正在汇总整场笔记…")
+        try:
+            merge_obj, merge_usage = await self._call_llm(build_merge_prompt(rec, chunk_reports))
+            notes = normalize_report(merge_obj, segments, duration)
+            summary, topics, key_points = notes["summary"], notes["topics"], notes["key_points"]
+            usage = merge_usage or last_usage
+        except Exception as e:
+            log.warning("合并整场笔记失败，使用分段结果兜底：%s", e)
+            summary, topics, key_points = fallback_notes(chunk_reports, duration)
+            usage = last_usage
+        return {
+            "summary": summary, "topics": topics, "key_points": key_points,
+            "qa": merge_qa(chunk_reports),
+        }, usage
 
     async def ask(self, recording_id: int, question: str) -> dict:
         """向一场已经转写好的录屏提问，回答只引用该场转写并附带时间戳。"""
