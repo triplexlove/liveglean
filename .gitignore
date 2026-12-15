@@ -1,0 +1,11 @@
+.venv/
+__pycache__/
+*.pyc
+data/
+logs/
+recordings/
+.DS_Store
+dist/
+build/
+.cache/
+.pytest_cache/

@@ -1,0 +1,139 @@
+#!/bin/bash
+# 打包 macOS（Apple 芯片）独立应用：dist/直播录制.app 和 dist/DouyinLiveRecorder-<版本>-arm64.dmg
+# 用法：scripts/build_mac_app.sh
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$ROOT"
+
+APP_NAME="直播录制"
+BUNDLE_ID="com.douyinrecorder.app"
+EXEC_NAME="DouyinRecorder"
+VERSION="$(sed -nE 's/^__version__ = "([^"]+)".*/\1/p' app/__init__.py)"
+FFMPEG_URL="https://github.com/eugeneware/ffmpeg-static/releases/download/b6.1.1/ffmpeg-darwin-arm64.gz"
+FFMPEG_CACHE="$ROOT/.cache/ffmpeg"
+BUILD="$ROOT/build"
+DIST="$ROOT/dist"
+APP="$DIST/$APP_NAME.app"
+RES="$APP/Contents/Resources"
+
+echo "==> 打包 $APP_NAME v$VERSION (arm64)"
+rm -rf "$BUILD" "$APP"
+mkdir -p "$BUILD" "$DIST" "$APP/Contents/MacOS" "$RES"
+
+# 1. 可移植的 Python 运行时（uv 自带的 python-build-standalone 构建）
+# 注意：不能用 `uv python find 3.12`，在项目目录里它返回的是 .venv，不可迁移。
+PYBIN="$(.venv/bin/python -c 'import os, sys; print(os.path.realpath(sys.executable))')"
+PYSRC="$(dirname "$(dirname "$PYBIN")")"
+[ -x "$PYSRC/bin/python3.12" ] || { echo "找不到独立的 Python 3.12 运行时：$PYSRC" >&2; exit 1; }
+if [ -f "$PYSRC/pyvenv.cfg" ]; then
+  echo "解析到的不是独立的 Python 运行时（$PYSRC 是虚拟环境），请检查 .venv/bin/python 的指向" >&2
+  exit 1
+fi
+echo "==> 复制 Python 运行时：$PYSRC"
+cp -R "$PYSRC" "$RES/python"
+# 精简用不到的部分
+rm -rf "$RES/python/lib/python3.12/test" "$RES/python/lib/python3.12/idlelib" \
+       "$RES/python/lib/python3.12/ensurepip" "$RES/python/share" "$RES/python/include" 2>/dev/null || true
+
+# 2. 第三方依赖装到独立的 site-packages，靠 PYTHONPATH 加载
+echo "==> 安装依赖"
+mkdir -p "$RES/site-packages"
+uv pip install --quiet --target "$RES/site-packages" \
+  "fastapi==0.168.1" "uvicorn==0.57.0" "httpx==0.29.0"
+
+# 3. 后端代码 + 网页界面
+echo "==> 复制后端代码"
+mkdir -p "$RES/backend"
+rsync -a --exclude '__pycache__' --exclude '*.pyc' --exclude '.DS_Store' "$ROOT/app" "$RES/backend/"
+
+# 验证打包后的 Python + 依赖能跑
+env -i HOME="$HOME" PATH=/usr/bin:/bin PYTHONPATH="$RES/backend:$RES/site-packages" \
+  "$RES/python/bin/python3.12" -c "import app, fastapi, uvicorn, httpx, sqlite3, ssl; print('    运行时自检通过')"
+
+# 4. 静态 ffmpeg（只依赖系统库）
+if [ ! -x "$FFMPEG_CACHE" ]; then
+  echo "==> 下载静态 ffmpeg"
+  mkdir -p "$(dirname "$FFMPEG_CACHE")"
+  curl -fsSL --max-time 180 -o "$FFMPEG_CACHE.gz" "$FFMPEG_URL"
+  gunzip -c "$FFMPEG_CACHE.gz" > "$FFMPEG_CACHE"
+  chmod +x "$FFMPEG_CACHE"
+fi
+echo "==> 复制 ffmpeg"
+cp "$FFMPEG_CACHE" "$RES/ffmpeg"
+chmod +x "$RES/ffmpeg"
+"$RES/ffmpeg" -hide_banner -version | head -1 | sed 's/^/    /'
+
+# 5. 图标
+echo "==> 生成图标"
+mkdir -p "$BUILD/AppIcon.iconset"
+swift scripts/make_icon.swift "$BUILD/AppIcon.iconset" >/dev/null
+iconutil -c icns "$BUILD/AppIcon.iconset" -o "$RES/AppIcon.icns"
+
+# 6. 编译 Swift 启动器
+echo "==> 编译启动器"
+swiftc -O -swift-version 5 -target arm64-apple-macos12.0 \
+  -framework AppKit -framework WebKit \
+  -o "$APP/Contents/MacOS/$EXEC_NAME" launcher/DouyinRecorder.swift
+
+# 7. Info.plist
+cat > "$APP/Contents/Info.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleDevelopmentRegion</key><string>zh_CN</string>
+  <key>CFBundleDisplayName</key><string>$APP_NAME</string>
+  <key>CFBundleExecutable</key><string>$EXEC_NAME</string>
+  <key>CFBundleIconFile</key><string>AppIcon</string>
+  <key>CFBundleIdentifier</key><string>$BUNDLE_ID</string>
+  <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+  <key>CFBundleName</key><string>$APP_NAME</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>$VERSION</string>
+  <key>CFBundleVersion</key><string>$VERSION</string>
+  <key>LSApplicationCategoryType</key><string>public.app-category.video</string>
+  <key>LSMinimumSystemVersion</key><string>12.0</string>
+  <key>NSHighResolutionCapable</key><true/>
+  <key>NSPrincipalClass</key><string>NSApplication</string>
+  <key>NSAppTransportSecurity</key>
+  <dict><key>NSAllowsLocalNetworking</key><true/></dict>
+</dict>
+</plist>
+EOF
+printf 'APPL????' > "$APP/Contents/PkgInfo"
+
+# 8. 临时签名（本机运行够用；分发到别的 Mac 首次打开需要按说明放行）
+echo "==> 签名"
+codesign --force --deep --sign - "$APP" >/dev/null 2>&1
+codesign --verify --deep --strict "$APP" && echo "    签名校验通过"
+
+# 9. DMG
+echo "==> 制作 DMG"
+DMGSRC="$BUILD/dmg"
+mkdir -p "$DMGSRC"
+cp -R "$APP" "$DMGSRC/"
+ln -s /Applications "$DMGSRC/应用程序"
+cat > "$DMGSRC/使用说明.txt" <<'EOF'
+直播录制（macOS · Apple 芯片）
+
+安装：
+1. 把「直播录制」拖到左边的「应用程序」文件夹。
+2. 第一次打开如果提示「无法验证开发者」：
+   打开「系统设置 → 隐私与安全性」，往下找到「直播录制」，
+   点「仍要打开」，再确认一次。只需要做这一次。
+3. 打开后在窗口里粘贴主播的主页分享链接，点「添加主播」，
+   再点卡片上的「定时」设置监控时段即可。
+
+说明：
+- 关掉窗口或退出应用，后台录制不会中断；直播开始时电脑要保持开机、不睡眠。
+- 录像默认保存在「影片/抖音直播录像」。
+- 菜单栏的红色圆点菜单里可以「退出并停止后台录制」。
+EOF
+hdiutil create -quiet -volname "$APP_NAME" -srcfolder "$DMGSRC" -ov -format UDZO \
+  "$DIST/DouyinLiveRecorder-${VERSION}-arm64.dmg"
+
+echo
+echo "==> 完成"
+echo "    App: $APP ($(du -sh "$APP" | cut -f1))"
+echo "    DMG: $DIST/DouyinLiveRecorder-${VERSION}-arm64.dmg ($(du -sh "$DIST/DouyinLiveRecorder-${VERSION}-arm64.dmg" | cut -f1))"
