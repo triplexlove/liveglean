@@ -33,11 +33,17 @@ DEFAULT_SETTINGS: dict = {
     "proxy_url": "",  # proxy_mode = custom 时使用，例如 http://127.0.0.1:7897
     "notify": True,  # 开播 / 录制结束时发 macOS 通知
     "ffmpeg_path": "",  # 留空 → 自动查找
+    "update_manifest_url": "https://raw.githubusercontent.com/triplexlove/liveglean/main/update/latest.json",  # 更新检查地址
+    "retention_enabled": True,  # 默认开启：自动清理到期视频文件释放磁盘（保留笔记/转写文字）
+    "retention_days": 30,  # 保留最近 N 天的视频文件
+    "retention_last_at": "",  # 内部记录：上次清理时间
+    "retention_last_freed_bytes": 0,  # 内部记录：上次释放字节数
+    "retention_last_cleaned_count": 0,  # 内部记录：上次清理条数
     # AI 学习笔记
     "ai_enabled": True,
-    "ai_auto_analyze": True,  # 录制结束后自动分析
+    "ai_auto_analyze": False,  # 默认关闭：录制结束后不自动分析，需要时手动点「AI 笔记」
     "ai_chat_capture": True,  # 录制时采集直播弹幕
-    "ai_base_url": "",  # OpenAI 兼容接口，例如 http://127.0.0.1:3425/v1
+    "ai_base_url": "",  # OpenAI 兼容接口，例如 http://127.0.0.1:8000/v1 或云端
     "ai_model": "",  # 例如 opencode-go/deepseek-v4.1-flash
     "ai_api_key": "",  # 本地服务可随便填；云端填真实 Key
     "ai_transcribe_engine": "apple",  # apple（系统离线语音，macOS 26+）
@@ -47,7 +53,7 @@ _FORMATS = ("mp4", "ts", "flv")
 _QUALITIES = ("original", "standard", "compact")
 _PROXY_MODES = ("direct", "system", "custom")
 _TRANSCRIBE_ENGINES = ("apple",)
-_BOOL_KEYS = ("keep_original", "notify", "ai_enabled", "ai_auto_analyze", "ai_chat_capture")
+_BOOL_KEYS = ("keep_original", "notify", "ai_enabled", "ai_auto_analyze", "ai_chat_capture", "retention_enabled")
 _INT_KEYS = ("poll_interval_sec", "stall_timeout_sec", "min_free_gb")
 
 
@@ -96,6 +102,15 @@ class Settings:
     def all(self) -> dict:
         return dict(self._data)
 
+    def set_internal(self, changes: dict) -> None:
+        """只更新内部维护的状态字段（如清理记录），不经过表单校验。"""
+        allowed = {"retention_last_at", "retention_last_freed_bytes", "retention_last_cleaned_count"}
+        unknown = set(changes) - allowed
+        if unknown:
+            raise ValueError(f"未知的内部设置项：{sorted(unknown)}")
+        self._data = {**self._data, **changes}
+        self._db.save_settings(self._data)
+
     def get(self, key: str):
         return self._data[key]
 
@@ -119,6 +134,12 @@ class Settings:
                 merged[key] = self._int(value, key, lo=10, hi=3600)
             elif key == "min_free_gb":
                 merged[key] = self._int(value, key, lo=0, hi=1000)
+            elif key == "retention_days":
+                merged[key] = self._int(value, key, lo=1, hi=3650)
+            elif key == "retention_last_at":
+                merged[key] = str(value or "").strip()
+            elif key in ("retention_last_freed_bytes", "retention_last_cleaned_count"):
+                merged[key] = self._int(value, key, lo=0, hi=10**15)
             elif key in _BOOL_KEYS:
                 merged[key] = self._bool(value)
             elif key == "record_format":
@@ -141,6 +162,11 @@ class Settings:
                 url = str(value or "").strip().rstrip("/")
                 if url and not url.startswith(("http://", "https://")):
                     raise ValueError("AI 接口地址需要以 http:// 或 https:// 开头")
+                merged[key] = url
+            elif key == "update_manifest_url":
+                url = str(value or "").strip()
+                if url and not url.startswith(("http://", "https://")):
+                    raise ValueError("更新检查地址需要以 http:// 或 https:// 开头")
                 merged[key] = url
             else:
                 merged[key] = str(value or "").strip()

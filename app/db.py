@@ -43,7 +43,9 @@ CREATE TABLE IF NOT EXISTS recordings (
     ai_status     TEXT NOT NULL DEFAULT 'none',  -- none | queued | transcribing | analyzing | completed | failed
     ai_error      TEXT,
     ai_progress   INTEGER NOT NULL DEFAULT 0,
-    ai_stage      TEXT NOT NULL DEFAULT ''
+    ai_stage      TEXT NOT NULL DEFAULT '',
+    video_cleaned_at    TEXT NOT NULL DEFAULT '',  -- 非空表示视频文件已按保留策略清理，笔记/转写仍保留
+    original_size_bytes INTEGER NOT NULL DEFAULT 0  -- 清理前的视频大小（用于展示）
 );
 CREATE TABLE IF NOT EXISTS streamer_state (
     streamer_id    INTEGER PRIMARY KEY REFERENCES streamers(id) ON DELETE CASCADE,
@@ -158,6 +160,8 @@ class Database:
                 "ai_error": "TEXT",
                 "ai_progress": "INTEGER NOT NULL DEFAULT 0",
                 "ai_stage": "TEXT NOT NULL DEFAULT ''",
+                "video_cleaned_at": "TEXT NOT NULL DEFAULT ''",
+                "original_size_bytes": "INTEGER NOT NULL DEFAULT 0",
             }
         }
         for table, cols in additions.items():
@@ -596,3 +600,159 @@ class Database:
             item["found"] = bool(item.get("found"))
             out.append(item)
         return out
+
+    # ---------- 资源库分页、筛选与存储统计 ----------
+
+    def query_recordings(self, q: str = "", streamer_id: int | None = None, ai_status: str = "",
+                         rec_status: str = "", date_from: str = "", date_to: str = "",
+                         sort: str = "newest", limit: int = 20, offset: int = 0) -> tuple[list[dict], int]:
+        where: list[str] = []
+        params: list = []
+        if rec_status == "recording":
+            where.append("r.status = 'recording'")
+        elif rec_status == "finished":
+            where.append("r.status != 'recording'")
+        if streamer_id is not None:
+            where.append("r.streamer_id = ?")
+            params.append(int(streamer_id))
+        if ai_status == "running":
+            where.append("r.ai_status IN ('queued','transcribing','analyzing')")
+        elif ai_status:
+            where.append("r.ai_status = ?")
+            params.append(ai_status)
+        if date_from:
+            where.append("substr(r.started_at, 1, 10) >= ?")
+            params.append(date_from[:10])
+        if date_to:
+            where.append("substr(r.started_at, 1, 10) <= ?")
+            params.append(date_to[:10])
+        text = (q or "").strip()
+        if text:
+            like = f"%{text}%"
+            where.append(
+                "(r.title LIKE ? OR r.streamer_name LIKE ? "
+                "OR EXISTS (SELECT 1 FROM ai_reports ar WHERE ar.recording_id = r.id "
+                "AND (ar.summary LIKE ? OR ar.key_points LIKE ?)) "
+                "OR EXISTS (SELECT 1 FROM qa_pairs qp WHERE qp.recording_id = r.id "
+                "AND (qp.question LIKE ? OR qp.answer LIKE ? OR qp.answer_quote LIKE ?)) "
+                "OR EXISTS (SELECT 1 FROM recording_questions rq WHERE rq.recording_id = r.id "
+                "AND (rq.question LIKE ? OR rq.answer LIKE ?)) "
+                "OR EXISTS (SELECT 1 FROM transcripts tr WHERE tr.recording_id = r.id AND tr.segments LIKE ?))"
+            )
+            params.extend([like] * 10)
+        order = {
+            "oldest": "r.started_at ASC, r.id ASC",
+            "duration": "r.duration_sec DESC, r.id DESC",
+            "size": "r.size_bytes DESC, r.id DESC",
+            "newest": "r.started_at DESC, r.id DESC",
+        }.get(sort, "r.started_at DESC, r.id DESC")
+        clause = ("WHERE " + " AND ".join(where)) if where else ""
+        limit = max(1, min(100, int(limit)))
+        offset = max(0, int(offset))
+        with self._conn() as conn:
+            total = int(conn.execute(f"SELECT COUNT(*) FROM recordings r {clause}", params).fetchone()[0])
+            rows = conn.execute(
+                f"SELECT r.* FROM recordings r {clause} ORDER BY {order} LIMIT ? OFFSET ?",
+                [*params, limit, offset],
+            ).fetchall()
+        return [self._recording(r) for r in rows], total
+
+    def storage_summary(self) -> dict:
+        with self._conn() as conn:
+            total = conn.execute(
+                "SELECT COUNT(*) c, COALESCE(SUM(size_bytes), 0) b FROM recordings WHERE status != 'recording'"
+            ).fetchone()
+            by = conn.execute(
+                "SELECT streamer_name, COUNT(*) c, COALESCE(SUM(size_bytes), 0) b "
+                "FROM recordings WHERE status != 'recording' GROUP BY streamer_name ORDER BY b DESC"
+            ).fetchall()
+            failed = conn.execute(
+                "SELECT COUNT(*) c, COALESCE(SUM(size_bytes), 0) b FROM recordings WHERE status = 'failed'"
+            ).fetchone()
+            paths = conn.execute(
+                "SELECT id, file_path FROM recordings WHERE status != 'recording' AND video_cleaned_at = '' "
+                "AND file_path IS NOT NULL AND file_path != ''"
+            ).fetchall()
+            cleaned = conn.execute(
+                "SELECT COUNT(*) c, COALESCE(SUM(original_size_bytes), 0) b FROM recordings WHERE video_cleaned_at != ''"
+            ).fetchone()
+        missing = sum(1 for row in paths if not Path(row["file_path"]).exists())
+        return {
+            "count": int(total["c"]),
+            "total_bytes": int(total["b"]),
+            "by_streamer": [
+                {"streamer_name": r["streamer_name"] or "未命名主播", "count": int(r["c"]), "bytes": int(r["b"])}
+                for r in by
+            ],
+            "failed_count": int(failed["c"]),
+            "failed_bytes": int(failed["b"]),
+            "missing_count": missing,
+            "cleaned_count": int(cleaned["c"]),
+            "cleaned_bytes": int(cleaned["b"]),
+        }
+
+    def list_failed_recordings(self) -> list[dict]:
+        with self._conn() as conn:
+            rows = conn.execute(
+                "SELECT * FROM recordings WHERE status = 'failed' ORDER BY id DESC"
+            ).fetchall()
+        return [self._recording(r) for r in rows]
+
+    def list_recordings_before(self, before_date: str) -> list[dict]:
+        with self._conn() as conn:
+            rows = conn.execute(
+                "SELECT * FROM recordings WHERE status != 'recording' AND substr(started_at, 1, 10) < ? ORDER BY id",
+                (before_date[:10],),
+            ).fetchall()
+        return [self._recording(r) for r in rows]
+
+    def get_transcript_segments(self, recording_id: int) -> list[dict]:
+        transcript = self.get_transcript(recording_id)
+        return transcript.get("segments", []) if transcript else []
+
+    # ---------- 知识库检索范围、自动清理 ----------
+
+    def knowledge_recordings(self, streamer_id: int | None = None, date_from: str = "",
+                             date_to: str = "") -> list[dict]:
+        """有转写或 AI 报告的已完成录像，供跨场知识库检索。"""
+        where = ["r.status != 'recording'", "(t.id IS NOT NULL OR ar.id IS NOT NULL)"]
+        params: list = []
+        if streamer_id is not None:
+            where.append("r.streamer_id = ?")
+            params.append(int(streamer_id))
+        if date_from:
+            where.append("substr(r.started_at, 1, 10) >= ?")
+            params.append(date_from[:10])
+        if date_to:
+            where.append("substr(r.started_at, 1, 10) <= ?")
+            params.append(date_to[:10])
+        with self._conn() as conn:
+            rows = conn.execute(
+                "SELECT r.id, r.title, r.streamer_name, r.started_at, r.streamer_id, r.duration_sec "
+                "FROM recordings r "
+                "LEFT JOIN transcripts t ON t.recording_id = r.id "
+                "LEFT JOIN ai_reports ar ON ar.recording_id = r.id "
+                f"WHERE {' AND '.join(where)} ORDER BY r.started_at DESC, r.id DESC",
+                params,
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def list_retention_candidates(self, before_date: str) -> list[dict]:
+        """到期可自动清理视频文件的录像：非录制中、非 AI 排队/处理中、尚未清理过。"""
+        with self._conn() as conn:
+            rows = conn.execute(
+                "SELECT * FROM recordings WHERE status != 'recording' AND video_cleaned_at = '' "
+                "AND ai_status NOT IN ('queued', 'transcribing', 'analyzing') "
+                "AND substr(started_at, 1, 10) < ? ORDER BY id",
+                (before_date[:10],),
+            ).fetchall()
+        return [self._recording(r) for r in rows]
+
+    def mark_video_cleaned(self, recording_id: int, cleaned_at: str, original_size_bytes: int) -> None:
+        """只把到期视频文件标记为已清理：保留记录、转写、AI 笔记和问答文字。"""
+        with self._conn() as conn:
+            conn.execute(
+                "UPDATE recordings SET video_cleaned_at = ?, original_size_bytes = ?, file_path = NULL, "
+                "parts = '[]', size_bytes = 0 WHERE id = ? AND status != 'recording'",
+                (cleaned_at, max(0, int(original_size_bytes or 0)), recording_id),
+            )

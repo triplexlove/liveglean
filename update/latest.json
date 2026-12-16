@@ -1,0 +1,8 @@
+{
+  "version": "0.9.1",
+  "published_at": "2026-12-16",
+  "notes": "拾播首个公开版本：\n- 品牌更名为拾播（LiveGlean）\n- 新增应用内检查更新\n- 支持 DeepSeek / GLM Coding Plan 预设与动态模型列表\n- 跨场知识库提问、Markdown 导出、自动清理到期视频保留文字笔记\n- 新增环境检测与修复、访达打开、新手引导",
+  "download_url": "https://github.com/triplexlove/liveglean/releases/download/v0.9.1/LiveGlean-0.9.1-arm64.dmg",
+  "release_url": "https://github.com/triplexlove/liveglean/releases/tag/v0.9.1",
+  "sha256": "525cec14ae0987de103f0d36359f28cc3da41e735b6aafebe625a749f12874b9"
+}

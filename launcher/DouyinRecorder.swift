@@ -1,4 +1,4 @@
-// 直播录制.app 的启动器：
+// 拾播（LiveGlean）App 的启动器：
 // 1. 用自带的 Python 运行时在后台运行录制服务（交给 launchd 托管，关掉窗口/退出界面也继续录）
 // 2. 用 WKWebView 显示本地界面
 // 3. 首次打开自动安装开机自启；托盘菜单可以彻底退出并停止服务
@@ -88,20 +88,22 @@ final class Launcher {
             return (0, "应用不完整：找不到内置的 ffmpeg。请重新安装应用。")
         }
 
+        let expectedVersion = appVersion
         let saved = readSavedPort()
-        if isHealthy(saved) { return (saved, nil) }
-        if isHealthy(defaultPort) { return (defaultPort, nil) }
+        // 只复用版本匹配的后台服务；旧版本后台进程仍在运行时不能被新界面复用（否则接口不匹配会显示“服务未连接”）
+        if let version = healthyVersion(saved), version == expectedVersion { return (saved, nil) }
+        if let version = healthyVersion(defaultPort), version == expectedVersion { return (defaultPort, nil) }
 
         let port = choosePort()
         installAndLoadAgent(port: port)
-        if waitHealthy(port: port, timeout: 15) {
+        if waitHealthy(port: port, timeout: 15, expectedVersion: expectedVersion) {
             savePort(port)
             return (port, nil)
         }
 
         // launchd 加载失败时（很少见）退回到直接启动子进程
         spawnBackend(port: port)
-        if waitHealthy(port: port, timeout: 15) {
+        if waitHealthy(port: port, timeout: 15, expectedVersion: expectedVersion) {
             savePort(port)
             return (port, nil)
         }
@@ -146,8 +148,12 @@ final class Launcher {
 
     // ---------- 健康检查 ----------
 
-    func isHealthy(_ port: Int) -> Bool {
-        guard let url = URL(string: "http://127.0.0.1:\(port)/api/health") else { return false }
+    private var appVersion: String {
+        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? ""
+    }
+
+    func healthyVersion(_ port: Int) -> String? {
+        guard let url = URL(string: "http://127.0.0.1:\(port)/api/health") else { return nil }
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = 1.0
         config.timeoutIntervalForResource = 1.6
@@ -155,26 +161,35 @@ final class Launcher {
         let session = URLSession(configuration: config)
         defer { session.finishTasksAndInvalidate() }
         let sem = DispatchSemaphore(value: 0)
-        var ok = false
+        var version: String?
         session.dataTask(with: url) { data, _, _ in
             if let data = data,
                let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                (obj["ok"] as? Bool) == true {
-                ok = true
+                version = (obj["version"] as? String) ?? ""
             }
             sem.signal()
         }.resume()
         _ = sem.wait(timeout: .now() + 1.9)
-        return ok
+        return version
     }
 
-    private func waitHealthy(port: Int, timeout: TimeInterval) -> Bool {
+    func isHealthy(_ port: Int) -> Bool {
+        healthyVersion(port) != nil
+    }
+
+    private func waitHealthy(port: Int, timeout: TimeInterval, expectedVersion: String? = nil) -> Bool {
         let deadline = Date().addingTimeInterval(timeout)
         while Date() < deadline {
-            if isHealthy(port) { return true }
+            if let version = healthyVersion(port), expectedVersion == nil || version == expectedVersion {
+                return true
+            }
             Thread.sleep(forTimeInterval: 0.4)
         }
-        return isHealthy(port)
+        if let version = healthyVersion(port) {
+            return expectedVersion == nil || version == expectedVersion
+        }
+        return false
     }
 
     // ---------- launchd 托管 ----------
@@ -254,7 +269,7 @@ final class Launcher {
     }
 }
 
-final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigationDelegate, WKDownloadDelegate {
     let launcher = Launcher()
     var window: NSWindow!
     var webView: WKWebView?
@@ -262,6 +277,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
     var port = defaultPort
     var statusLabel: NSTextField?
     var spinner: NSProgressIndicator?
+    var lastDownloadURL: URL?
 
     // ---------- 生命周期 ----------
 
@@ -269,8 +285,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         // 如果直接在 DMG 里打开：提醒先拖进「应用程序」，否则开机自启会指向临时挂载的磁盘
         if Bundle.main.bundlePath.hasPrefix("/Volumes/") {
             let alert = NSAlert()
-            alert.messageText = "请先把「直播录制」安装到「应用程序」文件夹"
-            alert.informativeText = "在这个窗口里把「直播录制」拖到左边的「应用程序」文件夹，然后再从「应用程序」里打开它。\n现在直接打开也能用，但重启电脑后后台录制会失效。"
+            alert.messageText = "请先把「拾播」安装到「应用程序」文件夹"
+            alert.informativeText = "在这个窗口里把「拾播」拖到左边的「应用程序」文件夹，然后再从「应用程序」里打开它。\n现在直接打开也能用，但重启电脑后后台录制会失效。"
             alert.addButton(withTitle: "退出，去安装")
             alert.addButton(withTitle: "仍要直接打开")
             if alert.runModal() == .alertFirstButtonReturn {
@@ -311,14 +327,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         let appItem = NSMenuItem()
         mainMenu.addItem(appItem)
         let appMenu = NSMenu()
-        appMenu.addItem(withTitle: "关于直播录制", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
+        appMenu.addItem(withTitle: "关于拾播", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
         appMenu.addItem(.separator())
-        appMenu.addItem(withTitle: "隐藏直播录制", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
+        appMenu.addItem(withTitle: "隐藏拾播", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
         let hideOthers = appMenu.addItem(withTitle: "隐藏其他", action: #selector(NSApplication.hideOtherApplications(_:)), keyEquivalent: "h")
         hideOthers.keyEquivalentModifierMask = [.command, .option]
         appMenu.addItem(withTitle: "全部显示", action: #selector(NSApplication.unhideAllApplications(_:)), keyEquivalent: "")
         appMenu.addItem(.separator())
-        appMenu.addItem(withTitle: "退出直播录制（录制继续）", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        appMenu.addItem(withTitle: "退出拾播（录制继续）", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         appItem.submenu = appMenu
 
         let editItem = NSMenuItem()
@@ -348,10 +364,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
     func buildStatusItem() {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         if let button = item.button {
-            let image = NSImage(systemSymbolName: "record.circle", accessibilityDescription: "直播录制")
+            let image = NSImage(systemSymbolName: "record.circle", accessibilityDescription: "拾播")
             image?.isTemplate = true
             button.image = image
-            button.toolTip = "直播录制"
+            button.toolTip = "拾播"
         }
         let menu = NSMenu()
         let open = NSMenuItem(title: "打开界面", action: #selector(showWindow), keyEquivalent: "")
@@ -377,7 +393,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
             backing: .buffered,
             defer: false
         )
-        window.title = "直播录制"
+        window.title = "拾播"
         window.minSize = NSSize(width: 920, height: 620)
         window.isReleasedWhenClosed = false
         window.delegate = self
@@ -387,7 +403,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         container.autoresizingMask = [.width, .height]
         window.contentView = container
 
-        let label = NSTextField(labelWithString: "正在启动直播录制…")
+        let label = NSTextField(labelWithString: "正在启动拾播…")
         label.font = NSFont.systemFont(ofSize: 16, weight: .medium)
         label.textColor = .secondaryLabelColor
         label.alignment = .center
@@ -434,7 +450,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
     @objc func quitAndStopService() {
         let alert = NSAlert()
         alert.messageText = "要停止后台录制服务吗？"
-        alert.informativeText = "正在进行的直播录制会停止（已录的内容会保存）。之后想继续录，重新打开「直播录制」即可。"
+        alert.informativeText = "正在进行的录制会停止（已录的内容会保存）。之后想继续录，重新打开「拾播」即可。"
         alert.addButton(withTitle: "继续录制")
         alert.addButton(withTitle: "停止服务并退出")
         let response = alert.runModal()
@@ -468,7 +484,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         statusLabel?.preferredMaxLayoutWidth = 760
 
         let alert = NSAlert()
-        alert.messageText = "直播录制没能启动"
+        alert.messageText = "拾播没能启动"
         alert.informativeText = message
         alert.addButton(withTitle: "好")
         alert.runModal()
@@ -492,6 +508,69 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
             decisionHandler(.cancel)
         } else {
             decisionHandler(.allow)
+        }
+    }
+
+    // 导出 Markdown / zip 等附件：交给 WKDownload 保存到「下载」文件夹
+    func webView(_ webView: WKWebView, decidePolicyFor navigationResponse: WKNavigationResponse,
+                 decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
+        if let http = navigationResponse.response as? HTTPURLResponse,
+           let disposition = http.value(forHTTPHeaderField: "Content-Disposition")?.lowercased(),
+           disposition.contains("attachment") {
+            decisionHandler(.download)
+            return
+        }
+        decisionHandler(.allow)
+    }
+
+    func webView(_ webView: WKWebView, navigationAction: WKNavigationAction, didBecome download: WKDownload) {
+        download.delegate = self
+    }
+
+    func webView(_ webView: WKWebView, navigationResponse: WKNavigationResponse, didBecome download: WKDownload) {
+        download.delegate = self
+    }
+
+    func download(_ download: WKDownload, decideDestinationUsing response: URLResponse, suggestedFilename: String,
+                  completionHandler: @escaping (URL?) -> Void) {
+        let fm = FileManager.default
+        guard let downloads = fm.urls(for: .downloadsDirectory, in: .userDomainMask).first else {
+            completionHandler(nil)
+            return
+        }
+        try? fm.createDirectory(at: downloads, withIntermediateDirectories: true)
+        var dest = downloads.appendingPathComponent(suggestedFilename)
+        if fm.fileExists(atPath: dest.path) {
+            let base = dest.deletingPathExtension().lastPathComponent
+            let ext = dest.pathExtension
+            let stamp = Int(Date().timeIntervalSince1970)
+            var idx = 1
+            while fm.fileExists(atPath: dest.path) {
+                let suffix = idx == 1 ? "\(stamp)" : "\(stamp)-\(idx)"
+                let name = ext.isEmpty ? "\(base)-\(suffix)" : "\(base)-\(suffix).\(ext)"
+                dest = downloads.appendingPathComponent(name)
+                idx += 1
+            }
+        }
+        lastDownloadURL = dest
+        completionHandler(dest)
+    }
+
+    func downloadDidFinish(_ download: WKDownload) {
+        DispatchQueue.main.async { [weak self] in
+            if let url = self?.lastDownloadURL {
+                NSWorkspace.shared.activateFileViewerSelecting([url])
+            }
+        }
+    }
+
+    func download(_ download: WKDownload, didFailWithError error: Error, resumeData: Data?) {
+        DispatchQueue.main.async {
+            let alert = NSAlert()
+            alert.messageText = "导出文件保存失败"
+            alert.informativeText = error.localizedDescription
+            alert.addButton(withTitle: "好")
+            alert.runModal()
         }
     }
 

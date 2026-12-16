@@ -1,12 +1,13 @@
 #!/bin/bash
-# 打包 macOS（Apple 芯片）独立应用：dist/直播录制.app 和 dist/DouyinLiveRecorder-<版本>-arm64.dmg
+# 打包 macOS（Apple 芯片）独立应用：dist/拾播.app 和 dist/LiveGlean-<版本>-arm64.dmg
 # 用法：scripts/build_mac_app.sh
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
-APP_NAME="直播录制"
+APP_NAME="拾播"
+DMG_BASENAME="LiveGlean"
 BUNDLE_ID="com.douyinrecorder.app"
 EXEC_NAME="DouyinRecorder"
 VERSION="$(sed -nE 's/^__version__ = "([^"]+)".*/\1/p' app/__init__.py)"
@@ -144,20 +145,29 @@ mkdir -p "$DMGSRC"
 cp -R "$APP" "$DMGSRC/"
 ln -s /Applications "$DMGSRC/应用程序"
 cat > "$DMGSRC/使用说明.txt" <<'EOF'
-直播录制（macOS · Apple 芯片）
+拾播 · LiveGlean（macOS · Apple 芯片）
 
 安装：
-1. 把「直播录制」拖到左边的「应用程序」文件夹。
+1. 把「拾播」拖到左边的「应用程序」文件夹。
 2. 第一次打开如果提示「无法验证开发者」：
-   打开「系统设置 → 隐私与安全性」，往下找到「直播录制」，
+   打开「系统设置 → 隐私与安全性」，往下找到「拾播」，
    点「仍要打开」，再确认一次。只需要做这一次。
+   如果你之前装过旧名字「直播录制」：把旧 App 移到废纸篓即可，
+   数据目录和录像保存路径不变，主播、时段和录像都会保留。
 3. 打开后在窗口里粘贴主播的主页分享链接，点「添加主播」，
    再点卡片上的「定时」设置监控时段即可。
 
 AI 学习笔记：
-- 录完直播后会自动生成学习笔记和观众问答（需要 macOS 26 或更新）。
+- 录完直播后默认不自动分析；需要时在录像库点「AI 笔记」手动生成学习笔记和观众问答（需要 macOS 26 或更新）。
 - 使用前在「设置 → AI 学习笔记」里填写 AI 接口地址、模型和 Key。
-- 录像库里有「AI 笔记」按钮，问答时间戳可以跳到录像原声。
+- 第一次打开会自动播放 9 步新手引导，跟着操作一遍就会用了；
+  以后想再看，点右上角的「?」按钮。
+- 录像库支持搜索、筛选和分页；点录像标题或「AI 笔记」进入详情页，
+  可以看录像、学习笔记、转写全文，也能向这场录屏提问和导出 .md。
+- 「知识库 → 跨场提问」可以针对全部录像提问，回答会带来源时间戳。
+- 默认会自动清理超过 30 天的视频文件（保留笔记/转写文字）；
+  「存储与清理」里可以查看占用、立即清理或清理失败记录。
+  AI 设置里可选 DeepSeek 或 GLM Coding Plan 预设，点「获取模型」「测试连接」即可使用。
 
 说明：
 - 关掉窗口或退出应用，后台录制不会中断；直播开始时电脑要保持开机、不睡眠。
@@ -165,9 +175,9 @@ AI 学习笔记：
 - 菜单栏的红色圆点菜单里可以「退出并停止后台录制」。
 EOF
 hdiutil create -quiet -volname "$APP_NAME" -srcfolder "$DMGSRC" -ov -format UDZO \
-  "$DIST/DouyinLiveRecorder-${VERSION}-arm64.dmg"
+  "$DIST/${DMG_BASENAME}-${VERSION}-arm64.dmg"
 
 echo
 echo "==> 完成"
 echo "    App: $APP ($(du -sh "$APP" | cut -f1))"
-echo "    DMG: $DIST/DouyinLiveRecorder-${VERSION}-arm64.dmg ($(du -sh "$DIST/DouyinLiveRecorder-${VERSION}-arm64.dmg" | cut -f1))"
+echo "    DMG: $DIST/${DMG_BASENAME}-${VERSION}-arm64.dmg ($(du -sh "$DIST/${DMG_BASENAME}-${VERSION}-arm64.dmg" | cut -f1))"

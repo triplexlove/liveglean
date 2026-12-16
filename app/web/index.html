@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>直播录制 · 抖音</title>
+  <title>拾播 · 直播学习助手</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%2318181b'/%3E%3Ccircle cx='16' cy='16' r='7' fill='%23ef4444'/%3E%3C/svg%3E">
   <script>
     try { const t = localStorage.getItem("theme"); if (t) document.documentElement.dataset.theme = t; } catch (e) {}
@@ -14,14 +14,21 @@
   <header class="topbar">
     <div class="brand">
       <span class="brand-dot" aria-hidden="true"></span>
-      <span class="brand-name">直播录制</span>
-      <span class="brand-sub">抖音 · 本地定时</span>
+      <span class="brand-name">拾播</span>
+      <span class="brand-sub">直播学习助手</span>
     </div>
     <div class="topbar-status" id="summary"></div>
     <div class="topbar-actions">
+      <button class="btn btn-ghost" id="open-diagnostics" title="检查录制组件、保存目录、AI 配置并修复常见问题">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/></svg>
+        检测修复
+      </button>
       <button class="btn btn-ghost" id="open-knowledge">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>
         知识库
+      </button>
+      <button class="icon-btn" id="open-tour" aria-label="新手引导" title="新手引导">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"/><path d="M12 17h.01"/></svg>
       </button>
       <button class="icon-btn" id="theme-toggle" aria-label="切换明暗主题" title="切换明暗主题"></button>
       <button class="btn btn-ghost" id="open-settings">
@@ -30,6 +37,13 @@
       </button>
     </div>
   </header>
+
+  <div class="update-banner" id="update-banner" hidden>
+    <span class="update-banner-text">发现新版本 <b id="update-banner-version"></b></span>
+    <span class="spacer"></span>
+    <button class="btn btn-sm btn-primary" id="update-banner-download" type="button">下载更新</button>
+    <button class="btn btn-sm btn-ghost" id="update-banner-dismiss" type="button">忽略</button>
+  </div>
 
   <main class="page">
     <section class="add-bar">
@@ -44,6 +58,11 @@
       <div class="section-head">
         <h2>监控中</h2>
         <span class="section-meta" id="streamers-meta"></span>
+        <span class="spacer"></span>
+        <button class="btn btn-sm btn-ghost" id="check-all" type="button" title="检测所有主播，只更新状态，不会自动开始录制">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36M21 3v6h-6"/></svg>
+          一键检测
+        </button>
       </div>
       <div class="grid" id="streamers"></div>
     </section>
@@ -59,9 +78,110 @@
           <button data-filter="finished">已结束</button>
         </div>
       </div>
+      <div class="library-toolbar">
+        <div class="library-search">
+          <input class="input" id="rec-search" placeholder="搜索标题、主播、AI 笔记、问答或转写…" autocomplete="off" spellcheck="false" aria-label="搜索录像">
+        </div>
+        <select class="select" id="rec-streamer" aria-label="按主播筛选">
+          <option value="">全部主播</option>
+        </select>
+        <select class="select" id="rec-ai-status" aria-label="按 AI 状态筛选">
+          <option value="">全部 AI 状态</option>
+          <option value="completed">AI 已完成</option>
+          <option value="running">AI 分析中</option>
+          <option value="none">未分析</option>
+          <option value="failed">AI 失败</option>
+        </select>
+        <select class="select" id="rec-sort" aria-label="排序">
+          <option value="newest">最新优先</option>
+          <option value="oldest">最早优先</option>
+          <option value="duration">时长最长</option>
+          <option value="size">体积最大</option>
+        </select>
+        <button class="btn btn-sm btn-ghost" id="open-library-folder" type="button" title="在访达中打开录像保存目录">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>
+          打开文件夹
+        </button>
+        <button class="btn btn-sm btn-ghost" id="export-all-notes" type="button" title="把所有已有 AI 笔记或转写的录像导出为 Markdown 压缩包">导出全部笔记</button>
+        <button class="btn btn-sm" id="open-storage" type="button">存储与清理</button>
+      </div>
+      <div class="library-dates">
+        <label>从 <input type="date" class="input input-sm" id="rec-from" aria-label="开始日期"></label>
+        <label>到 <input type="date" class="input input-sm" id="rec-to" aria-label="结束日期"></label>
+        <button class="btn btn-sm btn-ghost" id="rec-reset" type="button">清空筛选</button>
+        <span class="hint" id="rec-active-hint"></span>
+      </div>
       <div class="list" id="recordings"></div>
+      <div class="library-more" id="rec-more-wrap" hidden>
+        <button class="btn" id="rec-more" type="button">加载更多</button>
+        <span class="hint" id="rec-count"></span>
+      </div>
     </section>
   </main>
+
+  <section class="detail-view" id="detail-view" hidden>
+    <div class="detail-top">
+      <button class="btn btn-sm btn-ghost" id="detail-back" type="button">← 返回录像库</button>
+      <span class="spacer"></span>
+      <button class="btn btn-sm btn-ghost" id="detail-export" type="button">导出 .md</button>
+      <button class="btn btn-sm btn-ghost" id="detail-copy" type="button">复制 Markdown</button>
+      <button class="btn btn-sm btn-ghost" id="detail-reanalyze" type="button">重新分析</button>
+      <button class="btn btn-sm btn-danger-ghost" id="detail-delete" type="button">删除</button>
+    </div>
+    <header class="detail-head">
+      <div class="detail-badges" id="detail-badges"></div>
+      <h1 id="detail-title">录像详情</h1>
+      <p class="detail-sub tnum" id="detail-sub"></p>
+    </header>
+    <div class="detail-layout">
+      <div class="detail-main">
+        <div class="detail-video-wrap" id="detail-video-wrap">
+          <video id="detail-video" controls playsinline preload="metadata"></video>
+          <div class="detail-video-empty" id="detail-video-empty" hidden>录像文件不存在或已被移走</div>
+        </div>
+        <div class="detail-tabs segmented" id="detail-tabs">
+          <button type="button" data-dtab="ai" class="is-active">AI 学习笔记</button>
+          <button type="button" data-dtab="transcript">转写全文</button>
+        </div>
+        <div class="detail-panel" id="detail-panel-ai">
+          <div id="detail-ai-body" class="ai-body"></div>
+          <div class="ai-ask" id="detail-ask-box" style="display:none">
+            <div class="ai-label">向这场录屏提问</div>
+            <form class="ai-ask-form" id="detail-ask-form" autocomplete="off">
+              <input class="input" id="detail-ask-input" placeholder="例如：主播回答过关于…的问题吗？" maxlength="500" required>
+              <button class="btn btn-primary" id="detail-ask-btn" type="submit">提问</button>
+            </form>
+            <div class="ai-ask-list" id="detail-ask-list"></div>
+          </div>
+        </div>
+        <div class="detail-panel" id="detail-panel-transcript" hidden>
+          <div class="transcript-toolbar">
+            <input class="input" id="detail-transcript-query" placeholder="在转写全文里查找…" autocomplete="off">
+            <span class="hint" id="detail-transcript-meta"></span>
+          </div>
+          <div id="detail-transcript-list" class="transcript-list"></div>
+        </div>
+      </div>
+      <aside class="detail-aside">
+        <div class="detail-card">
+          <div class="ai-label">本场信息</div>
+          <dl class="detail-meta" id="detail-meta"></dl>
+          <div class="detail-path-row">
+            <span class="path" id="detail-path" title="录像文件路径"></span>
+            <button class="btn btn-sm btn-ghost" id="detail-reveal" type="button">在访达中显示</button>
+            <button class="btn btn-sm btn-ghost" id="detail-copy-path" type="button">复制路径</button>
+          </div>
+        </div>
+        <div class="detail-card">
+          <div class="ai-label">相关操作</div>
+          <div class="detail-actions">
+            <button class="btn btn-sm" id="detail-play" type="button">从头播放</button>
+            <button class="btn btn-sm btn-ghost" id="detail-open-knowledge" type="button">打开知识库</button>
+          </div>
+        </div>
+      </aside>
+    </div>
+  </section>
 
   <div class="toasts" id="toasts" aria-live="polite"></div>
 
@@ -83,9 +203,12 @@
 
   <dialog class="dialog" id="settings-dialog">
     <form class="dialog-card" id="settings-form">
-      <header class="dialog-head">
-        <h3>设置</h3>
-        <p>改动保存后立即生效，只保存在这台电脑上。</p>
+      <header class="dialog-head dialog-head-row">
+        <div>
+          <h3>设置</h3>
+          <p>改动保存后立即生效，只保存在这台电脑上。</p>
+        </div>
+        <button type="button" class="btn btn-sm btn-ghost" id="open-diagnostics-from-settings">环境检测与修复</button>
       </header>
       <div class="settings-grid">
         <div class="field span-2">
@@ -126,6 +249,12 @@
           <span class="help">低于这个值不再开始新的录制。</span>
         </div>
         <div class="field">
+          <label for="s-retention-days">保留视频天数</label>
+          <input class="input" id="s-retention-days" name="retention_days" type="number" min="1" max="3650">
+          <span class="help">默认 30 天；到期自动删除视频文件，保留文字笔记。</span>
+        </div>
+        <label class="check span-2"><input type="checkbox" id="s-retention-enabled" name="retention_enabled"> 自动清理到期视频文件（默认开启；只删视频文件，保留转写、AI 笔记和问答文字）</label>
+        <div class="field">
           <label for="s-proxy-mode">网络</label>
           <select class="select" id="s-proxy-mode" name="proxy_mode">
             <option value="direct">直连（推荐）</option>
@@ -139,22 +268,51 @@
         </div>
         <div class="settings-divider span-2">AI 学习笔记</div>
         <div class="field span-2">
-          <label for="s-ai-base-url">AI 接口地址</label>
-          <input class="input" id="s-ai-base-url" name="ai_base_url" placeholder="例如 http://127.0.0.1:3425/v1" spellcheck="false">
-          <span class="help">OpenAI 兼容的 /v1 地址；音频不上传，只有文字发给这个接口。</span>
+          <div class="field-label-row">
+            <label for="s-ai-base-url">AI 接口地址</label>
+            <div class="preset-buttons">
+              <button type="button" class="btn btn-sm btn-ghost" id="ai-use-deepseek">DeepSeek 预设</button>
+              <button type="button" class="btn btn-sm btn-ghost" id="ai-use-glm">GLM Coding Plan 预设</button>
+            </div>
+          </div>
+          <input class="input" id="s-ai-base-url" name="ai_base_url" placeholder="例如 https://api.deepseek.com/v1 或 https://open.bigmodel.cn/api/coding/paas/v4" spellcheck="false">
+          <span class="help">OpenAI 兼容接口地址，可用 DeepSeek 或 GLM Coding Plan 预设。音频不上传，只有文字和弹幕会发给这个接口。</span>
         </div>
-        <div class="field">
+        <div class="field span-2">
           <label for="s-ai-model">模型</label>
-          <input class="input" id="s-ai-model" name="ai_model" placeholder="例如 opencode-go/deepseek-v4.1-flash" spellcheck="false">
+          <div class="ai-model-row">
+            <select class="select" id="s-ai-model-select" aria-label="从接口获取的模型列表">
+              <option value="">点「获取模型」从接口加载可用模型</option>
+            </select>
+            <button type="button" class="btn btn-sm" id="ai-fetch-models">获取模型</button>
+            <button type="button" class="btn btn-sm btn-primary" id="ai-test-connection">测试连接</button>
+          </div>
+          <input class="input" id="s-ai-model" name="ai_model" placeholder="选择上方模型，或手动输入模型名" spellcheck="false">
+          <span class="help" id="ai-config-hint">模型不写死：填好接口地址和 API Key 后点「获取模型」，从接口返回的列表选择；获取失败也可以手动填写模型名。</span>
         </div>
         <div class="field">
           <label for="s-ai-key">API Key</label>
-          <input class="input" id="s-ai-key" name="ai_api_key" type="password" placeholder="本地服务可随便填" spellcheck="false">
+          <input class="input" id="s-ai-key" name="ai_api_key" type="password" placeholder="DeepSeek 等云端服务请填写真实 Key" spellcheck="false">
         </div>
         <label class="check"><input type="checkbox" id="s-ai-enabled" name="ai_enabled"> 启用 AI 学习笔记</label>
-        <label class="check"><input type="checkbox" id="s-ai-auto" name="ai_auto_analyze"> 录制结束后自动分析</label>
+        <label class="check"><input type="checkbox" id="s-ai-auto" name="ai_auto_analyze"> 录制结束后自动分析（默认关闭）</label>
         <label class="check"><input type="checkbox" id="s-ai-chat" name="ai_chat_capture"> 录制时采集直播弹幕</label>
-        <p class="hint span-2">转写使用 Apple 系统离线语音（macOS 26+，无需下载模型）。在「录像库」里可以查看每场的 AI 笔记和问答。</p>
+        <p class="hint span-2">转写使用 Apple 系统离线语音（macOS 26+，无需下载模型）；文字/弹幕会发给上面的 AI 接口。在「录像库」里可以查看每场的 AI 笔记和问答。</p>
+        <div class="settings-divider span-2">应用更新</div>
+        <div class="field span-2">
+          <label for="s-update-manifest-url">更新检查地址（高级）</label>
+          <input class="input" id="s-update-manifest-url" name="update_manifest_url" placeholder="https://.../latest.json" spellcheck="false">
+          <span class="help">默认从 GitHub 检查新版本；如果网络不便，可换成自己的静态 latest.json 地址。</span>
+        </div>
+        <div class="field span-2">
+          <div class="update-row">
+            <span class="hint" id="settings-update-status">当前版本 —</span>
+            <span class="spacer"></span>
+            <button type="button" class="btn btn-sm" id="settings-check-update">检查新版本</button>
+            <button type="button" class="btn btn-sm btn-primary" id="settings-download-update" hidden>下载更新</button>
+          </div>
+          <div class="update-notes" id="settings-update-notes" hidden></div>
+        </div>
         <label class="check span-2"><input type="checkbox" id="s-notify" name="notify"> 开播和录制结束时发 macOS 通知</label>
         <label class="check span-2"><input type="checkbox" id="s-keep-original" name="keep_original"> 转封装后保留原始 TS 分片</label>
       </div>
@@ -166,29 +324,6 @@
     </form>
   </dialog>
 
-  <dialog class="dialog" id="ai-dialog">
-    <div class="dialog-card ai-card">
-      <header class="dialog-head">
-        <h3 id="ai-title">AI 学习笔记</h3>
-        <p id="ai-sub"></p>
-      </header>
-      <div id="ai-body" class="ai-body"></div>
-      <div class="ai-ask" id="ai-ask-box" style="display:none">
-        <div class="ai-label">向这场录屏提问</div>
-        <form class="ai-ask-form" id="ai-ask-form" autocomplete="off">
-          <input class="input" id="ai-ask-input" placeholder="例如：主播回答过关于…的问题吗？" maxlength="500" required>
-          <button class="btn btn-primary" id="ai-ask-btn" type="submit">提问</button>
-        </form>
-        <div class="ai-ask-list" id="ai-ask-list"></div>
-      </div>
-      <footer class="dialog-foot">
-        <button class="btn btn-ghost" id="ai-copy" type="button">复制 Markdown</button>
-        <button class="btn btn-ghost" id="ai-reanalyze" type="button">重新分析</button>
-        <button class="btn btn-primary" data-close type="button">关闭</button>
-      </footer>
-    </div>
-  </dialog>
-
   <dialog class="dialog" id="knowledge-dialog">
     <div class="dialog-card knowledge-card">
       <header class="dialog-head">
@@ -198,6 +333,7 @@
       <div class="segmented" id="knowledge-tabs">
         <button type="button" data-ktab="qa" class="is-active">直播问答</button>
         <button type="button" data-ktab="video">视频评论</button>
+        <button type="button" data-ktab="ask">跨场提问</button>
       </div>
       <input class="input" id="knowledge-query" placeholder="搜索问题、回答或评论…" spellcheck="false" autocomplete="off">
       <div id="knowledge-list" class="knowledge-list"></div>
@@ -208,6 +344,21 @@
         </div>
         <p class="hint">免登录采集视频的热门评论（目前每个视频约前 10 条）；自动拉取主播全部作品后续支持。</p>
         <div id="video-list" class="video-list"></div>
+      </div>
+      <div id="ask-panel" class="ask-panel" style="display:none">
+        <div class="kb-ask-controls">
+          <select class="select" id="kb-ask-streamer" aria-label="提问范围：主播">
+            <option value="">全部主播</option>
+          </select>
+          <label>从 <input type="date" class="input input-sm" id="kb-ask-from" aria-label="提问开始日期"></label>
+          <label>到 <input type="date" class="input input-sm" id="kb-ask-to" aria-label="提问结束日期"></label>
+        </div>
+        <form class="ai-ask-form" id="kb-ask-form" autocomplete="off">
+          <input class="input" id="kb-ask-input" placeholder="例如：这些直播里主播回答过哪些关于…的问题？" maxlength="500" required>
+          <button class="btn btn-primary" id="kb-ask-btn" type="submit">跨场提问</button>
+        </form>
+        <p class="hint" id="kb-ask-scope">默认检索全部已完成 AI 笔记的录像，可按主播或日期缩小范围。回答只依据检索到的内容并附带来源。</p>
+        <div id="kb-ask-result" class="kb-ask-result"></div>
       </div>
       <footer class="dialog-foot">
         <button class="btn btn-primary" data-close type="button">关闭</button>
@@ -239,18 +390,54 @@
     </div>
   </dialog>
 
-  <dialog class="dialog" id="player-dialog">
-    <div class="dialog-card player-card">
-      <video id="player-video" controls playsinline preload="metadata"></video>
-      <div class="player-meta">
-        <div class="title" id="player-title"></div>
-        <div class="sub tnum" id="player-sub"></div>
+  <dialog class="dialog" id="storage-dialog">
+    <div class="dialog-card storage-card">
+      <header class="dialog-head">
+        <h3>存储与清理</h3>
+        <p>查看录像占用，清理失败记录或旧录像。</p>
+      </header>
+      <div id="storage-body" class="storage-body"></div>
+      <div class="storage-actions">
+        <div class="storage-action-row">
+          <div>
+            <b>清理失败记录</b>
+            <p class="hint" id="storage-failed-hint">删除失败或 0 字节的录像记录和残留文件。</p>
+          </div>
+          <button class="btn btn-sm btn-danger-ghost" id="storage-cleanup-failed" type="button">清理失败记录</button>
+        </div>
+        <div class="storage-action-row">
+          <div>
+            <b>按时间清理</b>
+            <p class="hint">删除 N 天之前已结束的录像（包括视频文件），录制中的不会动。</p>
+          </div>
+          <div class="storage-prune-form">
+            <input class="input input-sm" id="storage-prune-days" type="number" min="1" max="3650" value="30" aria-label="保留天数">
+            <span>天前</span>
+            <button class="btn btn-sm btn-danger-ghost" id="storage-prune" type="button">清理旧录像</button>
+          </div>
+        </div>
       </div>
-      <div class="player-toolbar">
-        <span class="path" id="player-path" title="点击选中路径"></span>
-        <button class="btn btn-sm btn-ghost" id="player-copy" type="button">复制路径</button>
-        <button class="btn btn-sm btn-ghost" data-close type="button">关闭</button>
-      </div>
+      <footer class="dialog-foot">
+        <button class="btn btn-primary" data-close type="button">关闭</button>
+      </footer>
+    </div>
+  </dialog>
+
+  <dialog class="dialog" id="diagnostics-dialog">
+    <div class="dialog-card diagnostics-card">
+      <header class="dialog-head">
+        <h3>环境检测与修复</h3>
+        <p>检查录制组件、保存目录、AI 配置和运行环境；常见问题可以一键修复。</p>
+      </header>
+      <div id="diagnostics-summary" class="diagnostics-summary"></div>
+      <div id="diagnostics-list" class="diagnostics-list"></div>
+      <div id="diagnostics-env" class="diagnostics-env"></div>
+      <footer class="dialog-foot">
+        <button class="btn btn-ghost" id="diagnostics-refresh" type="button">重新检测</button>
+        <span class="spacer"></span>
+        <button class="btn btn-ghost" type="button" data-close>关闭</button>
+        <button class="btn btn-primary" id="diagnostics-repair" type="button">一键修复</button>
+      </footer>
     </div>
   </dialog>
 
@@ -267,6 +454,23 @@
       </footer>
     </form>
   </dialog>
+
+  <div class="tour-blocker" id="tour-blocker" hidden></div>
+  <div class="tour-highlight" id="tour-highlight" hidden></div>
+  <div class="tour-card" id="tour-card" role="dialog" aria-modal="true" aria-labelledby="tour-title" aria-describedby="tour-body" tabindex="-1" hidden>
+    <div class="tour-top">
+      <span class="tour-step" id="tour-step"></span>
+      <button type="button" class="tour-skip" id="tour-skip">跳过引导</button>
+    </div>
+    <h3 id="tour-title"></h3>
+    <p id="tour-body"></p>
+    <div class="tour-dots" id="tour-dots" aria-hidden="true"></div>
+    <div class="tour-foot">
+      <button type="button" class="btn btn-sm btn-ghost" id="tour-prev">上一步</button>
+      <span class="spacer"></span>
+      <button type="button" class="btn btn-sm btn-primary" id="tour-next">下一步</button>
+    </div>
+  </div>
 
   <script src="/vendor/mpegts.min.js"></script>
   <script src="/app.js"></script>

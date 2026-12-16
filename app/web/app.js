@@ -26,6 +26,7 @@ const ICONS = {
   moon: svg('<path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/>'),
   users: svg('<path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75"/>'),
   video: svg('<path d="m22 8-6 4 6 4V8Z"/><rect x="2" y="6" width="14" height="12" rx="2"/>'),
+  folder: svg('<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>'),
 };
 const icon = (name) => ICONS[name] || "";
 
@@ -90,6 +91,46 @@ const state = {
   serverDown: false,
 };
 
+const library = {
+  filters: { q: "", streamer_id: "", ai_status: "", from: "", to: "", sort: "newest", rec_status: "all" },
+  total: 0,
+  hasMore: false,
+  seq: 0,
+  loading: false,
+};
+
+function hasLibraryFilters() {
+  const f = library.filters;
+  return !!(f.q || f.streamer_id || f.ai_status || f.from || f.to || (f.rec_status && f.rec_status !== "all"));
+}
+
+function buildLibraryParams(offset, limit) {
+  const f = library.filters;
+  const p = new URLSearchParams();
+  if (f.q) p.set("q", f.q);
+  if (f.streamer_id) p.set("streamer_id", f.streamer_id);
+  if (f.ai_status) p.set("ai_status", f.ai_status);
+  if (f.rec_status && f.rec_status !== "all") p.set("rec_status", f.rec_status);
+  if (f.from) p.set("date_from", f.from);
+  if (f.to) p.set("date_to", f.to);
+  p.set("sort", f.sort || "newest");
+  p.set("limit", limit);
+  p.set("offset", offset);
+  return p;
+}
+
+function renderStreamerFilter() {
+  const sel = $("#rec-streamer");
+  if (!sel) return;
+  const current = library.filters.streamer_id;
+  sel.innerHTML = '<option value="">全部主播</option>' + state.streamers
+    .map((s) => `<option value="${s.id}">${esc(s.nickname || s.web_rid || "未命名")}</option>`)
+    .join("");
+  const stillThere = [...sel.options].some((o) => o.value === current);
+  sel.value = stillThere ? current : "";
+  if (!stillThere && current) library.filters.streamer_id = "";
+}
+
 async function refreshStreamers() {
   const list = await api("/api/streamers");
   state.fetchedAt = Date.now();
@@ -98,18 +139,48 @@ async function refreshStreamers() {
   if (json !== state.lastStreamers) {
     state.lastStreamers = json;
     renderStreamers();
+    renderStreamerFilter();
   } else {
     renderSummary();
   }
 }
 
 async function refreshRecordings() {
-  const list = await api("/api/recordings?limit=200");
-  state.recordings = list;
-  const json = JSON.stringify([state.filter, list]);
+  const seq = ++library.seq;
+  // 定时刷新时保留已经「加载更多」出来的条数
+  const limit = Math.min(100, Math.max(20, state.recordings.length || 20));
+  const params = buildLibraryParams(0, limit);
+  const data = await api(`/api/library/recordings?${params}`);
+  if (seq !== library.seq) return;
+  state.recordings = data.items;
+  library.total = data.total;
+  library.hasMore = data.has_more;
+  const json = JSON.stringify([params.toString(), data.items]);
   if (json !== state.lastRecordings) {
     state.lastRecordings = json;
     renderRecordings();
+  }
+}
+
+async function loadLibrary({ append = false, limitCount = 20 } = {}) {
+  if (append && library.loading) return;
+  const seq = ++library.seq;
+  library.loading = true;
+  const offset = append ? state.recordings.length : 0;
+  const limit = append ? 20 : limitCount;
+  const params = buildLibraryParams(offset, limit);
+  try {
+    const data = await api(`/api/library/recordings?${params}`);
+    if (seq !== library.seq) return;
+    state.recordings = append ? state.recordings.concat(data.items) : data.items;
+    library.total = data.total;
+    library.hasMore = data.has_more;
+    state.lastRecordings = JSON.stringify([buildLibraryParams(0, limit).toString(), state.recordings]);
+    renderRecordings();
+  } catch (err) {
+    if (seq === library.seq) toast(err.message, "error");
+  } finally {
+    if (seq === library.seq) library.loading = false;
   }
 }
 
@@ -316,15 +387,17 @@ function recRowHTML(r) {
     }
   }
   const duration = live ? `<span data-elapsed="${live.elapsed_sec}">${fmtDuration(live.elapsed_sec)}</span>` : `<span>${fmtDuration(r.duration_sec)}</span>`;
+  const sizeBytes = live ? live.size_bytes : (r.video_cleaned_at ? (r.original_size_bytes || r.size_bytes) : r.size_bytes);
   return `
     <div class="rec-row ${r.status === "recording" ? "is-recording" : ""}" data-id="${r.id}">
       <div class="rec-main">
-        <div class="rec-title" title="${esc(r.title)}">${STATUS_PILL[r.status] || ""}${esc(r.title || "未命名直播")}</div>
+        <button type="button" class="rec-title rec-title-btn" data-action="detail" title="${esc(r.title || '未命名直播')} · 打开详情">${STATUS_PILL[r.status] || ""}${esc(r.title || "未命名直播")}</button>
         <div class="rec-meta">
           <span>${esc(r.streamer_name || "手动录制")}</span>
           <span>${fmtDate(r.started_at)}</span>
           ${duration}
-          <span>${fmtBytes(live ? live.size_bytes : r.size_bytes)}</span>
+          <span>${fmtBytes(sizeBytes)}</span>
+          ${r.video_cleaned_at ? '<span>视频已清理 · 笔记保留</span>' : ""}
           ${r.error ? `<span class="warn" title="${esc(r.error)}">${esc(r.error)}</span>` : ""}
           ${r.ai_status === "failed" && r.ai_error ? `<span class="warn" title="${esc(r.ai_error)}">AI：${esc(r.ai_error)}</span>` : ""}
         </div>
@@ -333,6 +406,7 @@ function recRowHTML(r) {
       <div class="rec-actions">
         ${aiAction}
         ${r.url ? `<button class="btn btn-sm" data-action="play">${icon("play")} 播放</button>` : ""}
+        ${r.file_exists ? `<button class="icon-btn" data-action="reveal" title="在访达中显示" aria-label="在访达中显示">${icon("folder")}</button>` : ""}
         ${r.file_exists ? `<button class="icon-btn" data-action="copy-path" title="复制文件路径" aria-label="复制文件路径">${icon("copy")}</button>` : ""}
         ${r.status !== "recording" ? `<button class="icon-btn is-danger" data-action="delete-rec" title="删除" aria-label="删除">${icon("trash")}</button>` : ""}
       </div>
@@ -340,8 +414,6 @@ function recRowHTML(r) {
 }
 
 function visibleRecordings() {
-  if (state.filter === "recording") return state.recordings.filter((r) => r.status === "recording");
-  if (state.filter === "finished") return state.recordings.filter((r) => r.status !== "recording");
   return state.recordings;
 }
 
@@ -349,15 +421,22 @@ function renderRecordings() {
   const list = visibleRecordings();
   const box = $("#recordings");
   if (!list.length) {
-    const message =
-      state.filter === "all" ? "还没有录像。主播在时段内开播后会自动录到这里。" : "这个筛选下暂时没有录像。";
+    const message = hasLibraryFilters()
+      ? "没有符合筛选条件的录像，换个关键词或清空筛选试试。"
+      : "还没有录像。主播在时段内开播后会自动录到这里。";
     box.innerHTML = `<div class="empty">${icon("video")}<span>${message}</span></div>`;
   } else {
     box.innerHTML = list.map(recRowHTML).join("");
   }
-  const total = state.recordings.filter((r) => r.status !== "recording");
-  const bytes = total.reduce((sum, r) => sum + (r.size_bytes || 0), 0);
-  $("#recordings-meta").textContent = total.length ? `${total.length} 段 · ${fmtBytes(bytes)}` : "";
+  $("#recordings-meta").textContent = library.total ? `共 ${library.total} 段` : "";
+  const wrap = $("#rec-more-wrap");
+  wrap.hidden = !list.length;
+  $("#rec-more").hidden = !library.hasMore;
+  $("#rec-more").disabled = false;
+  $("#rec-more").textContent = "加载更多";
+  $("#rec-count").textContent = list.length ? `已显示 ${list.length} / ${library.total}` : "";
+  const hint = $("#rec-active-hint");
+  if (hint) hint.textContent = hasLibraryFilters() ? "已应用筛选条件" : "";
 }
 
 /* ---------- 每秒刷新计时 ---------- */
@@ -388,8 +467,6 @@ function toast(message, type = "info") {
 const scheduleDialog = $("#schedule-dialog");
 const settingsDialog = $("#settings-dialog");
 const liveDialog = $("#live-dialog");
-const playerDialog = $("#player-dialog");
-const aiDialog = $("#ai-dialog");
 const knowledgeDialog = $("#knowledge-dialog");
 const confirmDialog = $("#confirm-dialog");
 
@@ -484,6 +561,22 @@ async function withSpinner(btn, fn) {
     btn.disabled = false;
   }
 }
+
+$("#check-all").addEventListener("click", async (e) => {
+  const btn = e.currentTarget;
+  await withSpinner(btn, async () => {
+    const res = await api("/api/streamers/check-all", { method: "POST" });
+    await refreshStreamers();
+    if (!res.checked) {
+      toast("还没有添加主播", "info");
+      return;
+    }
+    const parts = [`已检测 ${res.checked} 个主播`];
+    if (res.live) parts.push(`${res.live} 个直播中`);
+    if (res.errors) parts.push(`${res.errors} 个检测出错`);
+    toast(parts.join("，") + "（不会自动开始录制）", res.errors ? "info" : "success");
+  });
+});
 
 $("#streamers").addEventListener("click", async (e) => {
   const btn = e.target.closest("[data-action]");
@@ -664,9 +757,64 @@ $("#rec-filter").addEventListener("click", (e) => {
   const btn = e.target.closest("[data-filter]");
   if (!btn) return;
   state.filter = btn.dataset.filter;
+  library.filters.rec_status = btn.dataset.filter;
   document.querySelectorAll("#rec-filter button").forEach((b) => b.classList.toggle("is-active", b === btn));
   state.lastRecordings = "";
-  renderRecordings();
+  loadLibrary({ limitCount: 20 });
+});
+
+let recSearchTimer = null;
+function applyLibraryFilterChange() {
+  state.lastRecordings = "";
+  loadLibrary({ limitCount: 20 });
+}
+$("#rec-search").addEventListener("input", (e) => {
+  clearTimeout(recSearchTimer);
+  recSearchTimer = setTimeout(() => {
+    library.filters.q = e.target.value.trim();
+    applyLibraryFilterChange();
+  }, 260);
+});
+$("#rec-streamer").addEventListener("change", (e) => {
+  library.filters.streamer_id = e.target.value;
+  applyLibraryFilterChange();
+});
+$("#rec-ai-status").addEventListener("change", (e) => {
+  library.filters.ai_status = e.target.value;
+  applyLibraryFilterChange();
+});
+$("#rec-sort").addEventListener("change", (e) => {
+  library.filters.sort = e.target.value;
+  applyLibraryFilterChange();
+});
+$("#rec-from").addEventListener("change", (e) => {
+  library.filters.from = e.target.value;
+  applyLibraryFilterChange();
+});
+$("#rec-to").addEventListener("change", (e) => {
+  library.filters.to = e.target.value;
+  applyLibraryFilterChange();
+});
+$("#rec-reset").addEventListener("click", () => {
+  library.filters = { q: "", streamer_id: "", ai_status: "", from: "", to: "", sort: "newest", rec_status: "all" };
+  state.filter = "all";
+  $("#rec-search").value = "";
+  $("#rec-streamer").value = "";
+  $("#rec-ai-status").value = "";
+  $("#rec-sort").value = "newest";
+  $("#rec-from").value = "";
+  $("#rec-to").value = "";
+  document.querySelectorAll("#rec-filter button").forEach((b) => b.classList.toggle("is-active", b.dataset.filter === "all"));
+  renderStreamerFilter();
+  applyLibraryFilterChange();
+});
+$("#rec-more").addEventListener("click", async () => {
+  const btn = $("#rec-more");
+  btn.disabled = true;
+  btn.textContent = "加载中…";
+  await loadLibrary({ append: true });
+  btn.disabled = false;
+  btn.textContent = "加载更多";
 });
 
 $("#recordings").addEventListener("click", async (e) => {
@@ -676,16 +824,22 @@ $("#recordings").addEventListener("click", async (e) => {
   const rec = state.recordings.find((r) => r.id === id);
   if (!rec) return;
   const action = btn.dataset.action;
-  if (action === "play") {
-    openPlayer(rec);
+  if (action === "play" || action === "detail") {
+    openDetail(id);
   } else if (action === "ai-report") {
-    openAiReport(id);
+    openDetail(id);
   } else if (action === "ai-analyze") {
     try {
       await api(`/api/recordings/${id}/analyze`, { method: "POST" });
       state.lastRecordings = "";
       await refreshAll();
       toast("已加入 AI 分析队列", "success");
+    } catch (err) {
+      toast(err.message, "error");
+    }
+  } else if (action === "reveal") {
+    try {
+      await api(`/api/recordings/${id}/reveal`, { method: "POST" });
     } catch (err) {
       toast(err.message, "error");
     }
@@ -735,30 +889,6 @@ async function copyText(text, doneMessage) {
 }
 
 /* ---------- 播放器 ---------- */
-
-function openPlayer(rec, startAt = 0) {
-  $("#player-title").textContent = rec.title || "未命名直播";
-  $("#player-sub").textContent = `${rec.streamer_name || "手动录制"} · ${fmtDate(rec.started_at)} · ${fmtDuration(rec.duration_sec)} · ${fmtBytes(rec.size_bytes)}`;
-  $("#player-path").textContent = rec.file_path || "";
-  const video = $("#player-video");
-  video.src = rec.url;
-  if (startAt > 0) {
-    video.addEventListener("loadedmetadata", () => {
-      try { video.currentTime = startAt; } catch {}
-    }, { once: true });
-  }
-  playerDialog.showModal();
-  video.play().catch(() => {});
-}
-
-playerDialog.addEventListener("close", () => {
-  const video = $("#player-video");
-  video.pause();
-  video.removeAttribute("src");
-  video.load();
-});
-
-$("#player-copy").addEventListener("click", () => copyText($("#player-path").textContent, "路径已复制"));
 
 /* ---------- 实时预览 ---------- */
 
@@ -898,6 +1028,43 @@ $("#live-stage").addEventListener("click", (e) => {
 
 /* ---------- 设置 ---------- */
 
+const AI_DEFAULT_HINT = "模型不写死：先选 DeepSeek 或 GLM Coding Plan 预设，填好 API Key 后点「获取模型」，从接口返回的列表选择；获取失败也可以手动填写模型名。";
+const DEEPSEEK_BASE_URL = "https://api.deepseek.com/v1";
+const GLM_BASE_URL = "https://open.bigmodel.cn/api/coding/paas/v4";
+let aiModelsCache = { base: "", models: [] };
+
+function setAiHint(message, type = "") {
+  const el = $("#ai-config-hint");
+  el.textContent = message;
+  el.classList.toggle("is-ok", type === "ok");
+  el.classList.toggle("is-error", type === "error");
+}
+
+function fillAiModelOptions(models, preferred = "") {
+  const sel = $("#s-ai-model-select");
+  const input = $("#settings-form").elements.ai_model;
+  const current = (preferred || input.value || "").trim();
+  let value = models.includes(current) ? current : "";
+  if (!value && !current) {
+    // 使用接口返回的模型列表做推荐，而不是写死模型名
+    const suggestion = models.find((m) => m.toLowerCase() === "deepseek-chat") || (models.length === 1 ? models[0] : "");
+    if (suggestion) {
+      value = suggestion;
+      input.value = suggestion;
+    }
+  }
+  sel.innerHTML = '<option value="">从接口返回的模型列表选择…</option>' +
+    models.map((m) => `<option value="${esc(m)}">${esc(m)}</option>`).join("");
+  sel.value = models.includes(value) ? value : "";
+}
+
+function syncAiModelSelect() {
+  const input = $("#settings-form").elements.ai_model;
+  const sel = $("#s-ai-model-select");
+  const val = input.value.trim();
+  sel.value = [...sel.options].some((o) => o.value === val) ? val : "";
+}
+
 async function openSettings() {
   let info;
   try {
@@ -907,12 +1074,26 @@ async function openSettings() {
     return;
   }
   const form = $("#settings-form");
-  for (const key of ["output_dir", "record_format", "video_quality", "poll_interval_sec", "stall_timeout_sec", "min_free_gb", "proxy_mode", "proxy_url", "ai_base_url", "ai_model", "ai_api_key"]) {
+  for (const key of ["output_dir", "record_format", "video_quality", "poll_interval_sec", "stall_timeout_sec", "min_free_gb", "retention_days", "proxy_mode", "proxy_url", "ai_base_url", "ai_model", "ai_api_key", "update_manifest_url"]) {
     form.elements[key].value = info[key] ?? "";
   }
-  for (const key of ["notify", "keep_original", "ai_enabled", "ai_auto_analyze", "ai_chat_capture"]) {
+  for (const key of ["notify", "keep_original", "ai_enabled", "ai_auto_analyze", "ai_chat_capture", "retention_enabled"]) {
     form.elements[key].checked = !!info[key];
   }
+  // 只恢复之前从接口获取、且接口地址没变的模型列表；不会写死任何模型名
+  const sel = $("#s-ai-model-select");
+  if (aiModelsCache.base && aiModelsCache.base === (info.ai_base_url || "") && aiModelsCache.models.length) {
+    fillAiModelOptions(aiModelsCache.models, info.ai_model || "");
+  } else {
+    sel.innerHTML = '<option value="">点「获取模型」从接口加载可用模型</option>';
+    sel.value = "";
+  }
+  setAiHint(AI_DEFAULT_HINT, "");
+  const updateStatus = $("#settings-update-status");
+  updateStatus.textContent = `当前版本 ${info.app_version || ""}`;
+  updateStatus.classList.remove("is-ok", "is-error");
+  $("#settings-update-notes").hidden = true;
+  $("#settings-download-update").hidden = true;
   $("#settings-env").innerHTML = [
     info.ffmpeg_ok
       ? `${icon("check")} ffmpeg 可用`
@@ -925,6 +1106,77 @@ async function openSettings() {
 
 $("#open-settings").addEventListener("click", openSettings);
 
+function applyAiPreset(baseUrl, label) {
+  const f = $("#settings-form").elements;
+  f.ai_base_url.value = baseUrl;
+  f.ai_model.value = "";
+  aiModelsCache = { base: "", models: [] };
+  $("#s-ai-model-select").innerHTML = '<option value="">点「获取模型」从接口加载可用模型</option>';
+  $("#s-ai-model-select").value = "";
+  setAiHint(`已填入 ${label} 接口地址并清空旧模型。接着填好 API Key，点「获取模型」从接口返回的列表选择模型，再点「测试连接」。`, "");
+}
+
+$("#ai-use-deepseek").addEventListener("click", () => applyAiPreset(DEEPSEEK_BASE_URL, "DeepSeek"));
+$("#ai-use-glm").addEventListener("click", () => applyAiPreset(GLM_BASE_URL, "GLM Coding Plan"));
+
+$("#ai-fetch-models").addEventListener("click", async () => {
+  const form = $("#settings-form");
+  const f = form.elements;
+  const base = f.ai_base_url.value.trim();
+  if (!base) {
+    setAiHint("请先填写 AI 接口地址", "error");
+    return;
+  }
+  const btn = $("#ai-fetch-models");
+  btn.disabled = true;
+  btn.textContent = "获取中…";
+  setAiHint("正在从接口获取模型列表…", "");
+  try {
+    const res = await api("/api/ai/models", { method: "POST", body: { base_url: base, api_key: f.ai_api_key.value.trim() } });
+    const models = res.models || [];
+    aiModelsCache = { base: res.base_url || base, models };
+    fillAiModelOptions(models, f.ai_model.value.trim());
+    setAiHint(`已从接口获取 ${models.length} 个模型，请选择模型或继续手动填写。`, "ok");
+  } catch (err) {
+    setAiHint(err.message, "error");
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "获取模型";
+  }
+});
+
+$("#s-ai-model-select").addEventListener("change", (e) => {
+  const val = e.target.value;
+  if (val) {
+    $("#settings-form").elements.ai_model.value = val;
+    setAiHint(`已选择模型：${val}`, "");
+  }
+});
+$("#s-ai-model").addEventListener("input", syncAiModelSelect);
+
+$("#ai-test-connection").addEventListener("click", async () => {
+  const f = $("#settings-form").elements;
+  const base = f.ai_base_url.value.trim();
+  const model = f.ai_model.value.trim();
+  if (!base || !model) {
+    setAiHint("请先填写接口地址，并选择或填写模型", "error");
+    return;
+  }
+  const btn = $("#ai-test-connection");
+  btn.disabled = true;
+  btn.textContent = "测试中…";
+  setAiHint("正在测试连接（会发送一条很小的测试请求）…", "");
+  try {
+    const res = await api("/api/ai/test", { method: "POST", body: { base_url: base, model, api_key: f.ai_api_key.value.trim() } });
+    setAiHint(`${icon("check")} 连接成功：模型 ${res.model} 可用（${res.latency_ms} ms）`.replace(/<[^>]+>/g, ""), "ok");
+  } catch (err) {
+    setAiHint(err.message, "error");
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "测试连接";
+  }
+});
+
 $("#settings-form").addEventListener("submit", async (e) => {
   e.preventDefault();
   const f = e.target.elements;
@@ -935,6 +1187,8 @@ $("#settings-form").addEventListener("submit", async (e) => {
     poll_interval_sec: Number(f.poll_interval_sec.value),
     stall_timeout_sec: Number(f.stall_timeout_sec.value),
     min_free_gb: Number(f.min_free_gb.value),
+    retention_enabled: f.retention_enabled.checked,
+    retention_days: Number(f.retention_days.value),
     proxy_mode: f.proxy_mode.value,
     proxy_url: f.proxy_url.value.trim(),
     notify: f.notify.checked,
@@ -945,6 +1199,7 @@ $("#settings-form").addEventListener("submit", async (e) => {
     ai_base_url: f.ai_base_url.value.trim(),
     ai_model: f.ai_model.value.trim(),
     ai_api_key: f.ai_api_key.value.trim(),
+    update_manifest_url: f.update_manifest_url.value.trim(),
   };
   try {
     await api("/api/settings", { method: "PUT", body });
@@ -955,9 +1210,204 @@ $("#settings-form").addEventListener("submit", async (e) => {
   }
 });
 
+/* ---------- 应用更新检查（轻量版） ---------- */
+
+let latestUpdateInfo = null;
+const UPDATE_LAST_CHECK_KEY = ["douyin", "update-check-v1"].join("-");
+const UPDATE_IGNORED_VERSION_KEY = "douyin-update-ignored-version";
+
+function openExternal(url) {
+  if (!url) return;
+  const a = document.createElement("a");
+  a.href = url;
+  a.target = "_blank";
+  a.rel = "noopener";
+  a.style.display = "none";
+  document.body.appendChild(a);
+  a.click();
+  setTimeout(() => a.remove(), 800);
+}
+
+function updateDownloadUrl(info) {
+  return info?.download_url || info?.release_url || "";
+}
+
+$("#settings-check-update").addEventListener("click", async () => {
+  const btn = $("#settings-check-update");
+  const status = $("#settings-update-status");
+  const notes = $("#settings-update-notes");
+  const dl = $("#settings-download-update");
+  btn.disabled = true;
+  btn.textContent = "检查中…";
+  status.classList.remove("is-ok", "is-error");
+  notes.hidden = true;
+  dl.hidden = true;
+  try {
+    const info = await api("/api/update/check");
+    latestUpdateInfo = info;
+    if (info.update_available) {
+      status.textContent = `发现新版本 ${info.latest_version}（当前 ${info.current_version}）`;
+      status.classList.add("is-ok");
+      notes.textContent = info.notes || "点击「下载更新」打开下载页面。";
+      notes.hidden = !notes.textContent;
+      dl.hidden = !updateDownloadUrl(info);
+      $("#update-banner-version").textContent = info.latest_version;
+      $("#update-banner").hidden = false;
+    } else {
+      status.textContent = `已是最新版本（${info.current_version}）`;
+      status.classList.add("is-ok");
+    }
+  } catch (err) {
+    status.textContent = `检查更新失败：${err.message}`;
+    status.classList.add("is-error");
+    notes.textContent = "检查失败不影响正常使用；可稍后重试，或在上面更换更新检查地址。";
+    notes.hidden = false;
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "检查新版本";
+  }
+});
+
+$("#settings-download-update").addEventListener("click", () => {
+  const url = updateDownloadUrl(latestUpdateInfo);
+  if (url) openExternal(url);
+});
+
+$("#update-banner-download").addEventListener("click", () => {
+  const url = updateDownloadUrl(latestUpdateInfo);
+  if (url) openExternal(url);
+});
+$("#update-banner-dismiss").addEventListener("click", () => {
+  $("#update-banner").hidden = true;
+  if (latestUpdateInfo?.latest_version) {
+    try { localStorage.setItem(UPDATE_IGNORED_VERSION_KEY, latestUpdateInfo.latest_version); } catch {}
+  }
+});
+
+async function maybeCheckUpdate() {
+  if (state.serverDown || parseDetailHash()) return;
+  let last = 0;
+  let ignored = "";
+  try {
+    last = Number(localStorage.getItem(UPDATE_LAST_CHECK_KEY) || 0);
+    ignored = localStorage.getItem(UPDATE_IGNORED_VERSION_KEY) || "";
+  } catch {}
+  if (Date.now() - last < 24 * 3600 * 1000) return;
+  try {
+    const info = await api("/api/update/check");
+    latestUpdateInfo = info;
+    try { localStorage.setItem(UPDATE_LAST_CHECK_KEY, String(Date.now())); } catch {}
+    if (!info.update_available) return;
+    if (ignored && ignored === info.latest_version) return;
+    if (tourActive) return;
+    $("#update-banner-version").textContent = info.latest_version;
+    $("#update-banner").hidden = false;
+  } catch {
+    // 自动检查失败时静默，不打扰使用；用户可在设置里手动检查
+  }
+}
+
+/* ---------- 环境检测与修复 ---------- */
+
+const diagnosticsDialog = $("#diagnostics-dialog");
+
+function renderDiagnostics(report) {
+  const checks = report.checks || [];
+  const errors = Number(report.errors || 0);
+  const warnings = Number(report.warnings || 0);
+  const fixable = Number(report.fixable || 0);
+  const summary = $("#diagnostics-summary");
+  if (!errors && !warnings) {
+    summary.innerHTML = '<span class="pill pill-done">全部正常</span><span>录制所需环境已就绪，可以放心使用。</span>';
+  } else if (!errors) {
+    summary.innerHTML = `<span class="pill pill-unanswered">有 ${warnings} 项需要注意</span><span>没有发现阻塞录制的问题，按下面提示确认即可。</span>`;
+  } else {
+    summary.innerHTML = `<span class="pill pill-error">发现 ${errors} 个问题</span><span>${warnings ? `另有 ${warnings} 项提示，` : ""}按下面建议处理。</span>`;
+  }
+  $("#diagnostics-list").innerHTML = checks.map((c) => {
+    const status = c.status || "warning";
+    const tag = status === "ok" ? "正常" : status === "warning" ? "注意" : "异常";
+    return `<div class="diag-row is-${esc(status)}">
+      <span class="diag-icon">${status === "ok" ? icon("check") : icon("alert")}</span>
+      <div class="diag-main">
+        <div class="diag-label">
+          <b>${esc(c.label || "")}</b>
+          <span class="diag-tag">${tag}</span>
+          ${c.fixable ? '<span class="diag-fix-tag">可一键修复</span>' : ""}
+        </div>
+        <div class="diag-detail">${esc(c.detail || "")}</div>
+        ${c.hint ? `<div class="diag-hint">${esc(c.hint)}</div>` : ""}
+      </div>
+    </div>`;
+  }).join("");
+  const env = report.environment || {};
+  const envParts = [];
+  if (env.version) envParts.push(`版本 ${env.version}`);
+  if (env.platform) envParts.push(env.platform);
+  if (env.port) envParts.push(`端口 ${env.port}`);
+  if (env.data_dir) envParts.push(`数据目录 ${env.data_dir}`);
+  if (env.log_dir) envParts.push(`日志目录 ${env.log_dir}`);
+  $("#diagnostics-env").textContent = envParts.join(" · ");
+  const btn = $("#diagnostics-repair");
+  btn.disabled = fixable === 0;
+  btn.textContent = fixable ? `一键修复（${fixable} 项）` : (errors || warnings ? "需手动处理" : "全部正常");
+}
+
+async function loadDiagnostics() {
+  const summary = $("#diagnostics-summary");
+  const list = $("#diagnostics-list");
+  const btn = $("#diagnostics-repair");
+  summary.innerHTML = '<span class="pill">检测中…</span><span>正在检查录制环境，请稍候。</span>';
+  list.innerHTML = '<div class="diag-empty">正在检测…</div>';
+  $("#diagnostics-env").textContent = "";
+  btn.disabled = true;
+  btn.textContent = "检测中…";
+  try {
+    const report = await api("/api/diagnostics");
+    renderDiagnostics(report);
+  } catch (err) {
+    summary.innerHTML = '<span class="pill pill-error">检测失败</span>';
+    list.innerHTML = `<div class="diag-empty">${esc(err.message)}</div>
+      <div class="diag-hint">如果提示请求失败（404）或连不上本地服务，可能是后台服务还是旧版本：点菜单栏红色圆点 →「退出并停止后台录制…」，再重新打开新版 App。</div>`;
+    btn.disabled = true;
+    btn.textContent = "无法检测";
+  }
+}
+
+async function openDiagnostics() {
+  if (!diagnosticsDialog.open) diagnosticsDialog.showModal();
+  await loadDiagnostics();
+}
+
+$("#open-diagnostics").addEventListener("click", openDiagnostics);
+$("#open-diagnostics-from-settings").addEventListener("click", () => {
+  if (settingsDialog.open) settingsDialog.close();
+  openDiagnostics();
+});
+$("#diagnostics-refresh").addEventListener("click", loadDiagnostics);
+$("#diagnostics-repair").addEventListener("click", async () => {
+  const btn = $("#diagnostics-repair");
+  btn.disabled = true;
+  btn.textContent = "修复中…";
+  try {
+    const res = await api("/api/diagnostics/repair", { method: "POST" });
+    renderDiagnostics(res);
+    const actions = res.repaired || [];
+    const errs = res.repair_errors || [];
+    if (errs.length) toast(`部分修复失败：${errs.join("；")}`, "error");
+    else if (actions.length) toast(`已修复：${actions.join("、")}`, "success");
+    else toast("没有需要自动修复的项目", "info");
+    state.lastRecordings = "";
+    refreshAll();
+  } catch (err) {
+    toast(err.message, "error");
+    btn.disabled = false;
+    btn.textContent = "一键修复";
+  }
+});
+
 /* ---------- AI 学习笔记 ---------- */
 
-let aiCurrent = null;
 
 function pillForQa(status) {
   if (status === "answered") return '<span class="pill pill-answered">已回答</span>';
@@ -970,43 +1420,28 @@ function seekButton(sec, label) {
   return `<button type="button" class="ts-btn" data-seek="${Number(sec)}" title="跳到录像 ${fmtDuration(sec)}">${label || fmtDuration(sec)}</button>`;
 }
 
-function renderAiReport(rec, data) {
-  aiCurrent = { rec, data };
-  const title = rec?.title || "AI 学习笔记";
-  $("#ai-title").textContent = "AI 学习笔记";
-  $("#ai-sub").textContent = rec
-    ? `${rec.streamer_name || "手动录制"} · ${rec.title || "未命名直播"} · ${fmtDate(rec.started_at)}`
-    : "";
-  const body = $("#ai-body");
+function aiReportHTML(rec, data) {
   const report = data.report;
   if (data.status !== "completed" || !report) {
-    $("#ai-ask-box").style.display = "none";
-    $("#ai-ask-list").innerHTML = "";
     const messages = {
       queued: "已排队，等待分析…",
       transcribing: "正在转写语音…",
       analyzing: "正在生成学习笔记和问答…",
       failed: `分析失败：${data.error || "未知错误"}`,
-      none: "这段录像还没有分析，点「AI 笔记」开始分析。",
+      none: "这段录像还没有分析，点「重新分析」开始分析。",
     };
     const running = AI_RUNNING.includes(data.status);
     if (running) {
       const pct = Math.max(0, Math.min(100, Number(data.progress) || 0));
       const stage = data.stage || messages[data.status] || "AI 分析中…";
-      body.innerHTML = `<div class="ai-empty ai-progress-panel">
+      return `<div class="ai-empty ai-progress-panel">
         <div class="ai-progress-big">${aiBarHTML(data.status, data.progress)}</div>
         <div class="ai-stage">${esc(stage)}${aiIndeterminate(data.status, data.progress) ? "" : ` ${pct}%`}</div>
-        <p class="hint">AI 正在分析。可以关闭窗口，分析会在后台继续，完成后录像行会变成「AI 笔记」。</p>
+        <p class="hint">AI 正在分析，可以离开这个页面，分析会在后台继续。完成后回来就能看到笔记和问答。</p>
       </div>`;
-    } else {
-      body.innerHTML = `<div class="ai-empty">${esc(messages[data.status] || "还没有分析结果")}</div>`;
     }
-    $("#ai-copy").disabled = true;
-    return;
+    return `<div class="ai-empty">${esc(messages[data.status] || "还没有分析结果")}</div>`;
   }
-  $("#ai-copy").disabled = false;
-  $("#ai-ask-box").style.display = "";
-  renderAiQuestions(data.questions || []);
   const parts = [];
   if (report.summary) {
     parts.push(`<section class="ai-section"><div class="ai-label">一句话总结</div><p class="ai-summary">${esc(report.summary)}</p></section>`);
@@ -1042,12 +1477,11 @@ function renderAiReport(rec, data) {
   if (unanswered.length) {
     parts.push(`<section class="ai-section"><div class="ai-label">没有回答的问题（${unanswered.length}）</div><ul class="ai-unanswered">${unanswered.map((q) => `<li>${esc(q.question)}</li>`).join("")}</ul></section>`);
   }
-  body.innerHTML = parts.join("");
+  return parts.join("");
 }
 
-function aiMarkdown() {
-  if (!aiCurrent?.data?.report || !aiCurrent.rec) return "";
-  const { rec, data } = aiCurrent;
+function buildAiMarkdown(rec, data) {
+  if (!rec || !data?.report) return "";
   const r = data.report;
   const lines = [`# ${rec.title || "直播笔记"}`, "", `${rec.streamer_name || ""} · ${rec.started_at || ""}`, ""];
   if (r.summary) lines.push(`> ${r.summary}`, "");
@@ -1072,19 +1506,9 @@ function aiMarkdown() {
   return lines.join("\n");
 }
 
-let aiPollTimer = null;
-function stopAiPolling() {
-  if (aiPollTimer) clearInterval(aiPollTimer);
-  aiPollTimer = null;
-}
-
-function renderAiQuestions(list) {
-  const box = $("#ai-ask-list");
-  if (!list || !list.length) {
-    box.innerHTML = "";
-    return;
-  }
-  box.innerHTML = list.map((item) => {
+function aiQuestionsHTML(list) {
+  if (!list || !list.length) return "";
+  return list.map((item) => {
     const cites = (item.citations || []).map((c) => {
       const start = Number(c.start) || 0;
       const flag = c.verified === false ? '<span class="cite-flag">待核对</span>' : "";
@@ -1101,79 +1525,580 @@ function renderAiQuestions(list) {
   }).join("");
 }
 
-async function openAiReport(id) {
+/* ---------- 录像详情页 ---------- */
+
+let detailCurrent = null;
+let detailPollTimer = null;
+let detailVideoSrc = null;
+
+const AI_STATUS_PILL = {
+  completed: '<span class="pill pill-done">AI 已完成</span>',
+  failed: '<span class="pill pill-error">AI 失败</span>',
+  none: '<span class="pill">未分析</span>',
+  queued: '<span class="pill pill-ai">AI 排队中</span>',
+  transcribing: '<span class="pill pill-ai">AI 转写中</span>',
+  analyzing: '<span class="pill pill-ai">AI 分析中</span>',
+};
+
+function parseDetailTarget() {
+  const m = location.hash.match(/^#\/recording\/(\d+)(?:\?t=([\d.]+))?$/);
+  if (!m) return null;
+  return { id: Number(m[1]), startAt: m[2] ? Number(m[2]) : 0 };
+}
+
+function parseDetailHash() {
+  return parseDetailTarget()?.id ?? null;
+}
+
+function openDetail(id, startAt = 0) {
+  const next = `#/recording/${id}${startAt > 0 ? `?t=${Math.floor(startAt)}` : ""}`;
+  if (location.hash === next) routeDetail();
+  else location.hash = next;
+}
+
+function stopDetailPolling() {
+  if (detailPollTimer) clearTimeout(detailPollTimer);
+  detailPollTimer = null;
+}
+
+function resetDetailVideo() {
+  const video = $("#detail-video");
+  if (!video) return;
+  video.pause();
+  video.removeAttribute("src");
+  video.load();
+  detailVideoSrc = null;
+}
+
+function seekDetail(seconds) {
+  const video = $("#detail-video");
+  if (!detailVideoSrc) {
+    if (detailCurrent?.rec?.video_cleaned_at) toast("这段录像的视频文件已按保留策略清理，笔记和转写仍可查看", "info");
+    else toast("这段录像没有可播放的文件", "error");
+    return;
+  }
+  const target = Math.max(0, Number(seconds) || 0);
+  const apply = () => {
+    try { video.currentTime = target; } catch {}
+  };
+  if (video.readyState >= 1) apply();
+  else video.addEventListener("loadedmetadata", apply, { once: true });
+  video.play().catch(() => {});
+  $("#detail-video-wrap").scrollIntoView({ behavior: "smooth", block: "center" });
+}
+
+function highlightEscaped(text, query) {
+  const raw = String(text ?? "");
+  if (!query) return esc(raw);
+  const lower = raw.toLowerCase();
+  const q = query.toLowerCase();
+  let out = "";
+  let i = 0;
+  while (i < raw.length) {
+    const idx = lower.indexOf(q, i);
+    if (idx < 0) {
+      out += esc(raw.slice(i));
+      break;
+    }
+    out += esc(raw.slice(i, idx)) + `<mark>${esc(raw.slice(idx, idx + q.length))}</mark>`;
+    i = idx + q.length;
+  }
+  return out;
+}
+
+function renderDetailTranscript() {
+  if (!detailCurrent || !detailCurrent.transcript) return;
+  const segs = detailCurrent.transcript.segments || [];
+  const query = $("#detail-transcript-query").value.trim();
+  const lower = query.toLowerCase();
+  const list = lower ? segs.filter((s) => String(s.text || "").toLowerCase().includes(lower)) : segs;
+  $("#detail-transcript-meta").textContent = segs.length
+    ? (query ? `匹配 ${list.length} / ${segs.length} 段` : `共 ${segs.length} 段`)
+    : "";
+  if (!segs.length) {
+    $("#detail-transcript-list").innerHTML = `<div class="ai-empty">${detailCurrent.data.transcript ? "转写内容为空。" : "还没有转写全文。完成一次 AI 分析后，这里会显示带时间戳的完整转写。"}</div>`;
+    return;
+  }
+  if (!list.length) {
+    $("#detail-transcript-list").innerHTML = '<div class="ai-empty">没有找到匹配的转写片段。</div>';
+    return;
+  }
+  $("#detail-transcript-list").innerHTML = list.map((seg) => {
+    const start = Number(seg.start) || 0;
+    return `<button type="button" class="transcript-seg" data-seek="${start}" title="跳到 ${fmtDuration(start)}">
+      <span class="transcript-time">${fmtDuration(start)}</span>
+      <span class="transcript-text">${highlightEscaped(seg.text || "", query)}</span>
+    </button>`;
+  }).join("");
+}
+
+async function loadDetailTranscript() {
+  if (!detailCurrent) return;
+  const id = detailCurrent.rec.id;
+  if (detailCurrent.transcript) {
+    renderDetailTranscript();
+    return;
+  }
+  $("#detail-transcript-list").innerHTML = '<div class="ai-empty">正在加载转写…</div>';
+  try {
+    const tr = await api(`/api/recordings/${id}/transcript`);
+    if (!detailCurrent || detailCurrent.rec.id !== id) return;
+    detailCurrent.transcript = tr;
+    renderDetailTranscript();
+  } catch (err) {
+    if (detailCurrent && detailCurrent.rec.id === id) {
+      $("#detail-transcript-list").innerHTML = `<div class="ai-empty">${esc(err.message)}</div>`;
+    }
+  }
+}
+
+function setDetailTab(tab) {
+  if (!detailCurrent) return;
+  detailCurrent.tab = tab;
+  document.querySelectorAll("#detail-tabs button").forEach((b) => b.classList.toggle("is-active", b.dataset.dtab === tab));
+  $("#detail-panel-ai").hidden = tab !== "ai";
+  $("#detail-panel-transcript").hidden = tab !== "transcript";
+  if (tab === "transcript") loadDetailTranscript();
+}
+
+function renderDetail() {
+  if (!detailCurrent) return;
+  const { rec, data } = detailCurrent;
+  const title = rec.title || "未命名直播";
+  document.title = `${title} · 拾播`;
+  $("#detail-title").textContent = title;
+  $("#detail-sub").textContent = `${rec.streamer_name || "手动录制"} · ${fmtDate(rec.started_at)} · ${fmtDuration(rec.duration_sec)} · ${fmtBytes(rec.size_bytes)}`;
+  const aiStatus = data.status || rec.ai_status || "none";
+  $("#detail-badges").innerHTML = `${STATUS_PILL[rec.status] || ""}${AI_STATUS_PILL[aiStatus] || ""}${rec.video_cleaned_at ? '<span class="pill pill-unanswered">视频已清理</span>' : ""}`;
+
+  const wrap = $("#detail-video-wrap");
+  const video = $("#detail-video");
+  const empty = $("#detail-video-empty");
+  if (rec.url) {
+    empty.hidden = true;
+    wrap.classList.remove("is-missing");
+    if (detailVideoSrc !== rec.url) {
+      detailVideoSrc = rec.url;
+      video.src = rec.url;
+    }
+  } else {
+    empty.hidden = false;
+    wrap.classList.add("is-missing");
+    empty.textContent = rec.video_cleaned_at
+      ? "视频文件已按保留策略清理，释放了磁盘空间。AI 笔记、转写和问答文字仍然保留，可继续查看、搜索和提问。"
+      : "录像文件不存在或已被移走";
+    if (detailVideoSrc) {
+      detailVideoSrc = null;
+      video.removeAttribute("src");
+      video.load();
+    }
+  }
+
+  const rows = [
+    ["主播", rec.streamer_name || "手动录制"],
+    ["开始时间", rec.started_at ? rec.started_at.replace("T", " ") : "—"],
+    ["时长", fmtDuration(rec.duration_sec)],
+    ["大小", rec.video_cleaned_at ? `${fmtBytes(rec.original_size_bytes || rec.size_bytes)}（原大小）` : fmtBytes(rec.size_bytes)],
+    ["录制状态", ({ recording: "录制中", completed: "已完成", stopped: "已停止", failed: "失败" })[rec.status] || rec.status || "—"],
+  ];
+  if (rec.video_cleaned_at) rows.push(["视频文件", `已清理（${String(rec.video_cleaned_at).replace("T", " ").slice(0, 16)}，保留文字笔记）`]);
+  if (data.transcript?.engine) {
+    rows.push(["转写引擎", data.transcript.engine === "apple-speech" ? "Apple 离线语音" : data.transcript.engine]);
+  }
+  if (data.report?.model) rows.push(["分析模型", data.report.model]);
+  $("#detail-meta").innerHTML = rows.map(([k, v]) => `<div><dt>${esc(k)}</dt><dd>${esc(v)}</dd></div>`).join("");
+  $("#detail-path").textContent = rec.video_cleaned_at ? "视频文件已清理（原文件已删除，笔记和转写仍保留）" : (rec.file_path || "（无文件路径）");
+
+  const ready = data.status === "completed" && !!data.report;
+  $("#detail-copy").disabled = !ready;
+  $("#detail-export").disabled = !(data.report || data.transcript || data.questions?.length);
+  $("#detail-reanalyze").disabled = rec.status === "recording" || !rec.file_exists;
+  $("#detail-delete").disabled = rec.status === "recording";
+  $("#detail-play").disabled = !rec.url;
+  $("#detail-reveal").disabled = !rec.file_exists;
+
+  $("#detail-ai-body").innerHTML = aiReportHTML(rec, data);
+  $("#detail-ask-box").style.display = ready ? "" : "none";
+  $("#detail-ask-list").innerHTML = ready ? aiQuestionsHTML(data.questions || []) : "";
+
+  if (detailCurrent.tab === "transcript") {
+    if (detailCurrent.transcript) renderDetailTranscript();
+    else loadDetailTranscript();
+  }
+}
+
+function scheduleDetailPolling() {
+  stopDetailPolling();
+  if (!detailCurrent || !AI_RUNNING.includes(detailCurrent.data.status)) return;
+  detailPollTimer = setTimeout(async () => {
+    detailPollTimer = null;
+    if (!detailCurrent) return;
+    const id = detailCurrent.rec.id;
+    try {
+      const fresh = await api(`/api/recordings/${id}/ai`);
+      if (!detailCurrent || detailCurrent.rec.id !== id) return;
+      const wasRunning = AI_RUNNING.includes(detailCurrent.data.status);
+      detailCurrent.rec = fresh.recording;
+      detailCurrent.data = fresh;
+      if (wasRunning && !AI_RUNNING.includes(fresh.status)) {
+        detailCurrent.transcript = null;
+        state.lastRecordings = "";
+        refreshAll();
+      }
+      renderDetail();
+      if (AI_RUNNING.includes(fresh.status)) scheduleDetailPolling();
+    } catch {
+      if (detailCurrent && detailCurrent.rec.id === id) scheduleDetailPolling();
+    }
+  }, 2000);
+}
+
+async function showDetail(id, startAt = 0) {
+  stopDetailPolling();
+  const view = $("#detail-view");
+  if (detailCurrent && detailCurrent.rec.id !== id) resetDetailVideo();
+  if (!detailCurrent) resetDetailVideo();
+  detailCurrent = null;
+  view.hidden = false;
+  $(".page").hidden = true;
+  $("#detail-title").textContent = "加载中…";
+  $("#detail-sub").textContent = "";
+  $("#detail-badges").innerHTML = "";
+  $("#detail-ai-body").innerHTML = '<div class="ai-empty">正在加载…</div>';
+  $("#detail-ask-box").style.display = "none";
+  $("#detail-ask-list").innerHTML = "";
+  $("#detail-transcript-list").innerHTML = "";
+  $("#detail-transcript-meta").textContent = "";
+  $("#detail-transcript-query").value = "";
+  $("#detail-ask-input").value = "";
+  document.querySelectorAll("#detail-tabs button").forEach((b) => b.classList.toggle("is-active", b.dataset.dtab === "ai"));
+  $("#detail-panel-ai").hidden = false;
+  $("#detail-panel-transcript").hidden = true;
+  window.scrollTo(0, 0);
   try {
     const data = await api(`/api/recordings/${id}/ai`);
-    const rec = state.recordings.find((r) => r.id === id);
-    renderAiReport(rec, data);
-    aiDialog.showModal();
-    if (AI_RUNNING.includes(data.status)) {
-      stopAiPolling();
-      aiPollTimer = setInterval(async () => {
-        if (!aiDialog.open) { stopAiPolling(); return; }
-        try {
-          const fresh = await api(`/api/recordings/${id}/ai`);
-          renderAiReport(state.recordings.find((r) => r.id === id), fresh);
-          if (!AI_RUNNING.includes(fresh.status)) {
-            stopAiPolling();
-            state.lastRecordings = "";
-            refreshAll();
-          }
-        } catch {}
-      }, 2000);
+    if (parseDetailHash() !== id) return;
+    detailCurrent = { rec: data.recording, data, transcript: null, tab: "ai" };
+    renderDetail();
+    scheduleDetailPolling();
+    if (startAt > 0) {
+      setTimeout(() => {
+        if (detailCurrent && detailCurrent.rec.id === id && detailVideoSrc) seekDetail(startAt);
+      }, 260);
     }
   } catch (err) {
     toast(err.message, "error");
+    if (parseDetailHash() === id) location.hash = "";
   }
 }
 
-aiDialog.addEventListener("close", () => {
-  stopAiPolling();
-});
-
-$("#ai-copy").addEventListener("click", () => copyText(aiMarkdown(), "Markdown 已复制"));
-$("#ai-reanalyze").addEventListener("click", async () => {
-  if (!aiCurrent?.rec) return;
-  try {
-    await api(`/api/recordings/${aiCurrent.rec.id}/analyze`, { method: "POST" });
-    closeDialog(aiDialog);
-    state.lastRecordings = "";
-    await refreshAll();
-    toast("已重新加入 AI 分析队列", "success");
-  } catch (err) {
-    toast(err.message, "error");
+async function routeDetail() {
+  const target = parseDetailTarget();
+  if (!target) {
+    stopDetailPolling();
+    detailCurrent = null;
+    resetDetailVideo();
+    $("#detail-view").hidden = true;
+    $(".page").hidden = false;
+    document.title = "拾播 · 直播学习助手";
+    return;
   }
+  await showDetail(target.id, target.startAt || 0);
+}
+
+window.addEventListener("hashchange", routeDetail);
+
+$("#detail-back").addEventListener("click", () => { location.hash = ""; });
+$("#detail-tabs").addEventListener("click", (e) => {
+  const btn = e.target.closest("[data-dtab]");
+  if (btn) setDetailTab(btn.dataset.dtab);
 });
-function handleAiSeek(e) {
+$("#detail-ai-body").addEventListener("click", (e) => {
   const btn = e.target.closest("[data-seek]");
-  if (!btn || !aiCurrent?.rec) return;
-  aiDialog.close();
-  openPlayer(aiCurrent.rec, Number(btn.dataset.seek) || 0);
-}
-$("#ai-body").addEventListener("click", handleAiSeek);
-$("#ai-ask-list").addEventListener("click", handleAiSeek);
-$("#ai-ask-form").addEventListener("submit", async (e) => {
+  if (btn) seekDetail(Number(btn.dataset.seek) || 0);
+});
+$("#detail-ask-list").addEventListener("click", (e) => {
+  const btn = e.target.closest("[data-seek]");
+  if (btn) seekDetail(Number(btn.dataset.seek) || 0);
+});
+$("#detail-transcript-list").addEventListener("click", (e) => {
+  const btn = e.target.closest("[data-seek]");
+  if (btn) seekDetail(Number(btn.dataset.seek) || 0);
+});
+$("#detail-transcript-query").addEventListener("input", () => {
+  if (detailCurrent?.transcript) renderDetailTranscript();
+});
+$("#detail-ask-form").addEventListener("submit", async (e) => {
   e.preventDefault();
-  if (!aiCurrent?.rec) return;
-  const input = $("#ai-ask-input");
+  if (!detailCurrent) return;
+  const input = $("#detail-ask-input");
   const question = input.value.trim();
   if (!question) return;
-  const btn = $("#ai-ask-btn");
+  const btn = $("#detail-ask-btn");
   btn.disabled = true;
   btn.textContent = "查找中…";
   try {
-    const res = await api(`/api/recordings/${aiCurrent.rec.id}/ask`, {
-      method: "POST",
-      body: { question },
-    });
-    aiCurrent.data.questions = [res, ...(aiCurrent.data.questions || [])];
+    const res = await api(`/api/recordings/${detailCurrent.rec.id}/ask`, { method: "POST", body: { question } });
+    if (!detailCurrent) return;
+    detailCurrent.data.questions = [res, ...(detailCurrent.data.questions || [])];
     input.value = "";
-    renderAiQuestions(aiCurrent.data.questions);
+    $("#detail-ask-list").innerHTML = aiQuestionsHTML(detailCurrent.data.questions);
   } catch (err) {
     toast(err.message, "error");
   } finally {
     btn.disabled = false;
     btn.textContent = "提问";
+  }
+});
+$("#detail-copy").addEventListener("click", () => {
+  if (!detailCurrent) return;
+  const md = buildAiMarkdown(detailCurrent.rec, detailCurrent.data);
+  if (md) copyText(md, "Markdown 已复制");
+});
+$("#detail-copy-path").addEventListener("click", () => {
+  if (detailCurrent?.rec?.file_path) copyText(detailCurrent.rec.file_path, "路径已复制");
+});
+$("#detail-reveal").addEventListener("click", async () => {
+  if (!detailCurrent) return;
+  try {
+    await api(`/api/recordings/${detailCurrent.rec.id}/reveal`, { method: "POST" });
+  } catch (err) {
+    toast(err.message, "error");
+  }
+});
+$("#open-library-folder").addEventListener("click", async () => {
+  try {
+    await api("/api/library/reveal", { method: "POST" });
+  } catch (err) {
+    toast(err.message, "error");
+  }
+});
+function triggerDownload(url) {
+  const a = document.createElement("a");
+  a.href = url;
+  a.style.display = "none";
+  document.body.appendChild(a);
+  a.click();
+  setTimeout(() => a.remove(), 800);
+}
+$("#detail-export").addEventListener("click", () => {
+  if (!detailCurrent) return;
+  triggerDownload(`/api/recordings/${detailCurrent.rec.id}/export.md`);
+  toast("正在导出 Markdown…", "info");
+});
+$("#export-all-notes").addEventListener("click", async () => {
+  const btn = $("#export-all-notes");
+  btn.disabled = true;
+  try {
+    const info = await api("/api/library/export-count");
+    if (!info.count) {
+      toast("还没有可导出的 AI 笔记或转写", "info");
+      return;
+    }
+    triggerDownload("/api/library/export.md");
+    toast(`正在导出 ${info.count} 场笔记（zip）…`, "success");
+  } catch (err) {
+    toast(err.message, "error");
+  } finally {
+    btn.disabled = false;
+  }
+});
+$("#detail-play").addEventListener("click", () => seekDetail(0));
+$("#detail-open-knowledge").addEventListener("click", () => $("#open-knowledge").click());
+$("#detail-reanalyze").addEventListener("click", async () => {
+  if (!detailCurrent) return;
+  const id = detailCurrent.rec.id;
+  try {
+    await api(`/api/recordings/${id}/analyze`, { method: "POST" });
+    toast("已重新加入 AI 分析队列", "success");
+    const fresh = await api(`/api/recordings/${id}/ai`);
+    if (!detailCurrent || detailCurrent.rec.id !== id) return;
+    detailCurrent.rec = fresh.recording;
+    detailCurrent.data = fresh;
+    detailCurrent.transcript = null;
+    renderDetail();
+    scheduleDetailPolling();
+    state.lastRecordings = "";
+    refreshAll();
+  } catch (err) {
+    toast(err.message, "error");
+  }
+});
+$("#detail-delete").addEventListener("click", async () => {
+  if (!detailCurrent) return;
+  const rec = detailCurrent.rec;
+  const ok = await confirmDialogAsk({
+    title: "删除这段录像？",
+    message: rec.title || "未命名直播",
+    ok: "删除",
+    extra: '<label class="check"><input type="checkbox" id="confirm-delete-file"> 同时删除录像文件</label>',
+  });
+  if (!ok) return;
+  const deleteFile = $("#confirm-delete-file")?.checked;
+  try {
+    await api(`/api/recordings/${rec.id}?delete_file=${deleteFile ? "true" : "false"}`, { method: "DELETE" });
+    state.lastRecordings = "";
+    location.hash = "";
+    await refreshAll();
+    toast(deleteFile ? "录像记录和文件已删除" : "录像记录已删除", "success");
+  } catch (err) {
+    toast(err.message, "error");
+  }
+});
+
+/* ---------- 存储与清理 ---------- */
+
+const storageDialog = $("#storage-dialog");
+
+function renderStorage(data) {
+  const diskFree = data.disk_free_bytes != null ? fmtBytes(data.disk_free_bytes) : "—";
+  const diskTotal = data.disk_total_bytes != null ? fmtBytes(data.disk_total_bytes) : "—";
+  const by = (data.by_streamer || []).map((item) => {
+    const pct = data.total_bytes ? Math.max(2, Math.round((item.bytes / data.total_bytes) * 100)) : 0;
+    return `<div class="storage-bar-row">
+      <span class="storage-name" title="${esc(item.streamer_name)}">${esc(item.streamer_name)}</span>
+      <div class="storage-bar"><i style="width:${pct}%"></i></div>
+      <span class="storage-val tnum">${fmtBytes(item.bytes)} · ${item.count} 段</span>
+    </div>`;
+  }).join("") || '<div class="hint">还没有录像。</div>';
+  const r = data.retention || {};
+  const lastAt = r.last_at ? String(r.last_at).replace("T", " ").slice(0, 16) : "";
+  const cleanedNote = data.cleaned_count
+    ? `<div>累计已清理 ${data.cleaned_count} 段视频文件（原大小约 ${fmtBytes(data.cleaned_bytes)}）；对应笔记、转写和问答仍保留。</div>`
+    : "";
+  const policyBlock = `
+    <div class="storage-policy">
+      <div class="storage-policy-head">
+        <span>自动清理视频文件</span>
+        <span>${r.enabled ? `已开启 · 保留最近 ${r.days} 天` : `已关闭（设置保留 ${r.days} 天）`}</span>
+      </div>
+      <div>到期会自动删除磁盘上的视频文件（包括未合并分片）释放空间；录像记录、转写、AI 笔记和问答文字会保留，仍可搜索查看。录制中的不会清理。</div>
+      <div>下次到期：<b>${r.pending_count ?? 0}</b> 段，约 ${fmtBytes(r.pending_bytes || 0)}${lastAt ? ` · 上次清理 ${esc(lastAt)}：${r.last_cleaned_count ?? 0} 段，释放 ${fmtBytes(r.last_freed_bytes || 0)}` : " · 还没有自动清理记录"}</div>
+      ${cleanedNote}
+      <div class="storage-policy-actions">
+        <button class="btn btn-sm btn-ghost" id="storage-retention-run" type="button" ${r.pending_count ? "" : "disabled"}>立即清理到期视频${r.pending_count ? `（${r.pending_count} 段）` : ""}</button>
+        <span class="hint">保留天数或关闭可在「设置」里修改</span>
+      </div>
+    </div>`;
+  $("#storage-body").innerHTML = `
+    <div class="storage-stats">
+      <div class="storage-stat"><span>录像占用</span><strong>${fmtBytes(data.total_bytes)}</strong><em>${data.count} 段录像${data.cleaned_count ? ` · ${data.cleaned_count} 段视频已清理` : ""}</em></div>
+      <div class="storage-stat"><span>磁盘可用</span><strong>${diskFree}</strong><em>磁盘共 ${diskTotal}${data.disk_free_bytes != null && data.disk_free_bytes < 2 * 1024 ** 3 ? " · 空间偏紧" : ""}</em></div>
+      <div class="storage-stat"><span>需要关注</span><strong>${data.failed_count + data.missing_count}</strong><em>${data.failed_count} 条失败 · ${data.missing_count} 条缺文件</em></div>
+    </div>
+    ${policyBlock}
+    <div class="storage-dir">
+      <span class="ai-label">保存目录</span>
+      <div class="detail-path-row">
+        <span class="path" id="storage-path"></span>
+        <button class="btn btn-sm btn-ghost" id="storage-reveal" type="button">在访达中打开</button>
+        <button class="btn btn-sm btn-ghost" id="storage-copy-path" type="button">复制路径</button>
+      </div>
+    </div>
+    <div class="storage-breakdown">
+      <div class="ai-label">按主播占用</div>
+      ${by}
+    </div>`;
+  $("#storage-path").textContent = data.output_dir || "";
+  $("#storage-copy-path").addEventListener("click", () => copyText(data.output_dir || "", "路径已复制"));
+  $("#storage-reveal").addEventListener("click", async () => {
+    try {
+      await api("/api/library/reveal", { method: "POST" });
+    } catch (err) {
+      toast(err.message, "error");
+    }
+  });
+  const runBtn = $("#storage-retention-run");
+  runBtn?.addEventListener("click", async () => {
+    const ok = await confirmDialogAsk({
+      title: "立即清理到期视频？",
+      message: `会删除超过 ${r.days} 天的视频文件（包括分片）释放磁盘空间，录像记录、转写、AI 笔记和问答文字仍会保留。视频文件删除后无法恢复。`,
+      ok: "确认清理",
+      extra: '<label class="check"><input type="checkbox" id="confirm-retention-ack"> 我知道到期的视频文件会被永久删除</label>',
+    });
+    if (!ok) return;
+    if (!$("#confirm-retention-ack")?.checked) {
+      toast("请先勾选确认再清理", "error");
+      return;
+    }
+    runBtn.disabled = true;
+    try {
+      const res = await api("/api/maintenance/retention/run", { method: "POST" });
+      toast(res.cleaned ? `已清理 ${res.cleaned} 段到期视频，释放 ${fmtBytes(res.freed_bytes)}` : "没有需要清理的到期视频", res.cleaned ? "success" : "info");
+      await loadStorage();
+      state.lastRecordings = "";
+      await refreshAll();
+    } catch (err) {
+      toast(err.message, "error");
+      runBtn.disabled = false;
+    }
+  });
+  const failedHint = $("#storage-failed-hint");
+  failedHint.textContent = data.failed_count
+    ? `有 ${data.failed_count} 条失败记录，约 ${fmtBytes(data.failed_bytes)}。清理会删除这些记录和残留文件。`
+    : "目前没有失败记录。";
+  $("#storage-cleanup-failed").disabled = !data.failed_count;
+}
+
+async function loadStorage() {
+  const body = $("#storage-body");
+  body.innerHTML = '<div class="ai-empty">正在统计…</div>';
+  try {
+    const data = await api("/api/storage");
+    renderStorage(data);
+  } catch (err) {
+    body.innerHTML = `<div class="ai-empty">${esc(err.message)}</div>`;
+    $("#storage-failed-hint").textContent = "统计失败";
+    $("#storage-cleanup-failed").disabled = true;
+  }
+}
+
+$("#open-storage").addEventListener("click", async () => {
+  storageDialog.showModal();
+  await loadStorage();
+});
+$("#storage-cleanup-failed").addEventListener("click", async () => {
+  const ok = await confirmDialogAsk({
+    title: "清理失败记录？",
+    message: "会删除所有失败的录像记录及其残留文件，不影响成功的录像。",
+    ok: "清理",
+  });
+  if (!ok) return;
+  try {
+    const res = await api("/api/maintenance/cleanup-failed", { method: "POST" });
+    toast(`已清理 ${res.removed} 条失败记录（${fmtBytes(res.bytes)}）`, "success");
+    await loadStorage();
+    state.lastRecordings = "";
+    await refreshAll();
+  } catch (err) {
+    toast(err.message, "error");
+  }
+});
+$("#storage-prune").addEventListener("click", async () => {
+  const days = Number($("#storage-prune-days").value);
+  if (!Number.isInteger(days) || days < 1 || days > 3650) {
+    toast("请输入 1–3650 之间的天数", "error");
+    return;
+  }
+  const ok = await confirmDialogAsk({
+    title: `清理 ${days} 天前的录像？`,
+    message: `会删除 ${days} 天之前已结束的录像记录及视频文件，无法恢复。`,
+    ok: "确认清理",
+    extra: '<label class="check"><input type="checkbox" id="confirm-prune-ack"> 我知道这些录像文件会被永久删除</label>',
+  });
+  if (!ok) return;
+  if (!$("#confirm-prune-ack")?.checked) {
+    toast("请先勾选确认再清理", "error");
+    return;
+  }
+  try {
+    const res = await api("/api/maintenance/prune", { method: "POST", body: { days } });
+    toast(`已清理 ${res.removed} 段旧录像（${fmtBytes(res.bytes)}）`, "success");
+    await loadStorage();
+    state.lastRecordings = "";
+    await refreshAll();
+  } catch (err) {
+    toast(err.message, "error");
   }
 });
 
@@ -1220,12 +2145,56 @@ function renderVideoComments(list) {
     </div>`).join("");
 }
 
+function populateKbAskStreamers() {
+  const sel = $("#kb-ask-streamer");
+  if (!sel) return;
+  const current = sel.value;
+  sel.innerHTML = '<option value="">全部主播</option>' + state.streamers
+    .map((s) => `<option value="${s.id}">${esc(s.nickname || s.web_rid || "未命名")}</option>`).join("");
+  sel.value = [...sel.options].some((o) => o.value === current) ? current : "";
+}
+
+function renderKnowledgeAnswer(res) {
+  const box = $("#kb-ask-result");
+  const scope = res.scope || {};
+  const parts = [`检索了 ${scope.recordings_searched ?? 0} 场已完成录像`];
+  if (res.found) parts.push(`命中 ${scope.matched_recordings ?? 0} 场 · ${(res.citations || []).length} 条引用`);
+  else if (scope.matched_sources) parts.push(`在 ${scope.matched_recordings ?? 0} 场里找到 ${scope.matched_sources} 段相关材料，但不足以回答`);
+  const scopeText = parts.join("，");
+  if (!res.found) {
+    box.innerHTML = `<div class="kb-answer-card">
+      <div class="ai-label">跨场回答</div>
+      <div class="kb-answer-text">${esc(res.answer || "这些录像里没有找到相关内容")}</div>
+      <div class="kb-scope">${esc(scopeText)}</div>
+    </div>`;
+    return;
+  }
+  const cites = (res.citations || []).map((c) => `
+    <button type="button" class="kb-cite" data-rec="${c.recording_id}" data-start="${Number(c.start) || 0}" title="打开录像详情并跳到 ${fmtDuration(c.start)}">
+      <span class="kb-cite-head">
+        <b>${esc(c.recording_title || "未命名直播")}</b>
+        <span>${esc(c.streamer_name || "")}</span>
+        <span>${fmtDate(c.started_at)}</span>
+        <span class="cite-time">${fmtDuration(c.start)}</span>
+        <span>${c.kind === "qa" ? "观众问答" : c.kind === "note" ? "本场笔记" : "口播转写"}</span>
+        ${c.verified === false ? '<span class="cite-flag">原话待核对</span>' : ""}
+      </span>
+      <span class="kb-cite-quote">${esc(c.quote || "")}</span>
+    </button>`).join("");
+  box.innerHTML = `<div class="kb-answer-card">
+    <div class="ai-label">跨场回答</div>
+    <div class="kb-answer-text">${esc(res.answer || "")}</div>
+    <div class="kb-scope">${esc(scopeText)}${res.confidence ? ` · 置信度 ${Math.round(res.confidence * 100)}%` : ""}</div>
+    ${cites ? `<div class="kb-cites">${cites}</div>` : ""}
+  </div>`;
+}
+
 async function loadKnowledge(query) {
   try {
     if (knowledgeTab === "qa") {
       const groups = await api(`/api/knowledge?q=${encodeURIComponent(query || "")}`);
       renderKnowledge(groups);
-    } else {
+    } else if (knowledgeTab === "video") {
       const list = await api(`/api/video-comments?q=${encodeURIComponent(query || "")}`);
       renderVideoComments(list);
     }
@@ -1237,15 +2206,62 @@ async function loadKnowledge(query) {
 function setKnowledgeTab(tab) {
   knowledgeTab = tab;
   document.querySelectorAll("#knowledge-tabs button").forEach((b) => b.classList.toggle("is-active", b.dataset.ktab === tab));
+  $("#knowledge-query").style.display = tab === "ask" ? "none" : "";
   $("#knowledge-list").style.display = tab === "qa" ? "" : "none";
   $("#video-panel").style.display = tab === "video" ? "" : "none";
-  loadKnowledge($("#knowledge-query").value.trim());
+  $("#ask-panel").style.display = tab === "ask" ? "" : "none";
+  if (tab === "ask") populateKbAskStreamers();
+  else loadKnowledge($("#knowledge-query").value.trim());
 }
 
 $("#open-knowledge").addEventListener("click", () => {
   $("#knowledge-query").value = "";
+  populateKbAskStreamers();
   setKnowledgeTab("qa");
   knowledgeDialog.showModal();
+});
+$("#kb-ask-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const input = $("#kb-ask-input");
+  const question = input.value.trim();
+  if (!question) return;
+  const streamer = $("#kb-ask-streamer").value;
+  const dateFrom = $("#kb-ask-from").value;
+  const dateTo = $("#kb-ask-to").value;
+  if (dateFrom && dateTo && dateFrom > dateTo) {
+    toast("开始日期不能晚于结束日期", "error");
+    return;
+  }
+  const btn = $("#kb-ask-btn");
+  btn.disabled = true;
+  btn.textContent = "检索中…";
+  const box = $("#kb-ask-result");
+  box.innerHTML = '<div class="kb-empty">正在本地检索相关片段并请求 AI 归纳，请稍候…</div>';
+  try {
+    const res = await api("/api/knowledge/ask", {
+      method: "POST",
+      body: {
+        question,
+        streamer_id: streamer ? Number(streamer) : null,
+        date_from: dateFrom,
+        date_to: dateTo,
+      },
+    });
+    renderKnowledgeAnswer(res);
+  } catch (err) {
+    box.innerHTML = `<div class="kb-answer-card"><div class="kb-answer-text">${esc(err.message)}</div></div>`;
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "跨场提问";
+  }
+});
+$("#kb-ask-result").addEventListener("click", (e) => {
+  const btn = e.target.closest(".kb-cite");
+  if (!btn) return;
+  const id = Number(btn.dataset.rec);
+  const start = Number(btn.dataset.start) || 0;
+  knowledgeDialog.close();
+  openDetail(id, start);
 });
 $("#knowledge-query").addEventListener("input", (e) => {
   clearTimeout(knowledgeTimer);
@@ -1256,7 +2272,7 @@ $("#knowledge-list").addEventListener("click", (e) => {
   if (!btn) return;
   const id = Number(btn.dataset.rec);
   knowledgeDialog.close();
-  openAiReport(id);
+  openDetail(id);
 });
 $("#knowledge-tabs").addEventListener("click", (e) => {
   const btn = e.target.closest("[data-ktab]");
@@ -1279,6 +2295,271 @@ $("#video-fetch").addEventListener("click", async () => {
     btn.disabled = false;
     btn.textContent = "导入评论";
   }
+});
+
+/* ---------- 新手引导（Guided Tour + Coach Marks） ---------- */
+
+const TOUR_SEEN_KEY = ["douyin", "tour-seen-v1"].join("-");
+let tourActive = false;
+let tourIndex = 0;
+let tourCurrentTarget = null;
+let tourResumePending = false;
+
+const TOUR_STEPS = [
+  {
+    centered: true,
+    nextLabel: "开始了解",
+    title: "欢迎使用拾播",
+    body: "花一分钟带你认识界面。你可以按设定的时间自动录制抖音直播，录完还能用 AI 整理学习笔记和观众问答。",
+  },
+  {
+    target: ".add-bar",
+    placement: "below",
+    title: "第一步：添加主播",
+    body: "把主播主页的分享链接、直播间链接或抖音号粘贴到输入框，点「添加主播」。添加后不会马上开录，可以放心。",
+  },
+  {
+    target: () => document.querySelector(".card [data-action='schedule']") || document.querySelector("#streamers"),
+    placement: "below",
+    title: "设置监控时段",
+    body: () => document.querySelector(".card [data-action='schedule']")
+      ? "点卡片上的「定时」，选择星期和时间段。只在时段内检测开播，开播后自动录制，下播自动停止。"
+      : "添加主播后，点卡片上的「定时」设置星期和时间段。只在时段内自动检测并录制，下播自动停止。",
+  },
+  {
+    target: "#check-all",
+    placement: "below",
+    title: "一键检测",
+    body: "想看现在谁在直播，点这里一次检测所有主播。只更新状态，不会自动开始录制；要马上录某一场，点卡片上的「立即录制」。",
+  },
+  {
+    target: "#rec-search",
+    placement: "below",
+    title: "录像库与 AI 笔记",
+    body: "录完的直播都会出现在下面。可以搜索标题、AI 笔记和转写内容；点录像标题进入详情页，查看学习笔记、转写全文，还能向这场录屏提问。",
+  },
+  {
+    target: "#open-storage",
+    placement: "below",
+    title: "存储与清理",
+    body: "这里能看到录像占了多少空间，清理失败记录，或者删除很多天之前的旧录像。",
+  },
+  {
+    target: "#open-knowledge",
+    placement: "below",
+    title: "知识库",
+    body: "各场直播里的观众问答会自动汇总到这里，重复问题会合并；也可以导入抖音视频的评论。",
+  },
+  {
+    target: "#open-settings",
+    placement: "below",
+    title: "设置与 AI 学习笔记",
+    body: "在设置里可以选择录制画质、保存目录和 AI 接口。录制结束后默认不会自动分析，需要时在录像详情页点「AI 笔记」手动开始。",
+  },
+  {
+    centered: true,
+    nextLabel: "开始使用",
+    title: "准备好了",
+    body: "先添加一个主播并设置定时就可以开始用了。以后想再看引导，点右上角的「?」按钮。",
+  },
+];
+
+function tourSeen() {
+  try {
+    return localStorage.getItem(TOUR_SEEN_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
+function markTourSeen() {
+  try {
+    localStorage.setItem(TOUR_SEEN_KEY, "1");
+  } catch {}
+}
+
+function resolveTourTarget(step) {
+  if (!step?.target) return null;
+  try {
+    const el = typeof step.target === "function" ? step.target() : document.querySelector(step.target);
+    if (!el || !el.getClientRects().length) return null;
+    return el;
+  } catch {
+    return null;
+  }
+}
+
+function positionTour() {
+  if (!tourActive) return;
+  const step = TOUR_STEPS[tourIndex];
+  const card = $("#tour-card");
+  const hi = $("#tour-highlight");
+  const blocker = $("#tour-blocker");
+  const el = step.centered ? null : tourCurrentTarget;
+  const rect = el ? el.getBoundingClientRect() : null;
+  const vw = window.innerWidth;
+  const vh = window.innerHeight;
+  const margin = 12;
+
+  card.hidden = false;
+  const cw = card.offsetWidth;
+  const ch = card.offsetHeight;
+
+  if (!rect) {
+    hi.hidden = true;
+    blocker.classList.add("is-centered");
+    card.dataset.placement = "center";
+    card.style.left = `${Math.max(margin, (vw - cw) / 2)}px`;
+    card.style.top = `${Math.max(margin, (vh - ch) / 2)}px`;
+    return;
+  }
+
+  blocker.classList.remove("is-centered");
+  hi.hidden = false;
+  const pad = 6;
+  const hx = Math.max(4, rect.left - pad);
+  const hy = Math.max(4, rect.top - pad);
+  hi.style.left = `${hx}px`;
+  hi.style.top = `${hy}px`;
+  hi.style.width = `${Math.max(8, Math.min(vw - 8 - hx, rect.width + pad * 2))}px`;
+  hi.style.height = `${Math.max(8, Math.min(vh - 8 - hy, rect.height + pad * 2))}px`;
+
+  const gap = 14;
+  const below = { x: rect.left + rect.width / 2 - cw / 2, y: rect.bottom + gap };
+  const above = { x: rect.left + rect.width / 2 - cw / 2, y: rect.top - gap - ch };
+  const right = { x: rect.right + gap, y: rect.top + rect.height / 2 - ch / 2 };
+  const left = { x: rect.left - gap - cw, y: rect.top + rect.height / 2 - ch / 2 };
+  const fits = {
+    below: below.y + ch <= vh - margin,
+    above: above.y >= margin,
+    right: right.x + cw <= vw - margin,
+    left: left.x >= margin,
+  };
+  const order = step.placement === "above"
+    ? ["above", "below", "right", "left"]
+    : ["below", "above", "right", "left"];
+  const chosenName = order.find((name) => fits[name]);
+  const chosen = chosenName ? { name: chosenName, ...({ below, above, right, left }[chosenName]) } : null;
+  if (chosen) {
+    card.dataset.placement = chosen.name;
+    card.style.left = `${Math.min(vw - margin - cw, Math.max(margin, chosen.x))}px`;
+    card.style.top = `${Math.min(vh - margin - ch, Math.max(margin, chosen.y))}px`;
+  } else {
+    card.dataset.placement = "center";
+    card.style.left = `${Math.max(margin, (vw - cw) / 2)}px`;
+    card.style.top = `${Math.max(margin, (vh - ch) / 2)}px`;
+  }
+}
+
+function showTourStep(index) {
+  if (!tourActive) return;
+  tourIndex = Math.max(0, Math.min(TOUR_STEPS.length - 1, index));
+  const step = TOUR_STEPS[tourIndex];
+  const el = step.centered ? null : resolveTourTarget(step);
+  tourCurrentTarget = el;
+
+  document.body.classList.remove("tour-lock");
+  if (el) el.scrollIntoView({ block: "center", inline: "nearest", behavior: "auto" });
+  document.body.classList.add("tour-lock");
+
+  const title = typeof step.title === "function" ? step.title() : step.title;
+  const body = typeof step.body === "function" ? step.body() : step.body;
+  $("#tour-step").textContent = `新手引导 · 第 ${tourIndex + 1} / ${TOUR_STEPS.length} 步`;
+  $("#tour-title").textContent = title;
+  $("#tour-body").textContent = body;
+  $("#tour-prev").hidden = tourIndex === 0;
+  $("#tour-next").textContent = step.nextLabel || (tourIndex === TOUR_STEPS.length - 1 ? "开始使用" : "下一步");
+  $("#tour-dots").innerHTML = TOUR_STEPS.map((_, i) =>
+    `<span class="tour-dot ${i === tourIndex ? "is-active" : i < tourIndex ? "is-done" : ""}"></span>`
+  ).join("");
+
+  const card = $("#tour-card");
+  card.hidden = false;
+  positionTour();
+  requestAnimationFrame(() => positionTour());
+  setTimeout(() => positionTour(), 60);
+  card.focus({ preventScroll: true });
+}
+
+function endTour() {
+  if (!tourActive) return;
+  markTourSeen();
+  tourActive = false;
+  tourCurrentTarget = null;
+  document.body.classList.remove("tour-lock");
+  $("#tour-blocker").hidden = true;
+  $("#tour-highlight").hidden = true;
+  $("#tour-card").hidden = true;
+}
+
+function startTour(force = false) {
+  if (tourActive) return;
+  if (!force && tourSeen()) return;
+  if (parseDetailHash() || !$("#detail-view").hidden) {
+    if (tourResumePending) return;
+    tourResumePending = true;
+    location.hash = "";
+    setTimeout(() => {
+      tourResumePending = false;
+      $("#detail-view").hidden = true;
+      $(".page").hidden = false;
+      if (!tourActive) startTour(force);
+    }, 360);
+    return;
+  }
+  document.querySelectorAll("dialog[open]").forEach((d) => {
+    try { d.close(); } catch {}
+  });
+  tourActive = true;
+  tourCurrentTarget = null;
+  document.body.classList.add("tour-lock");
+  $("#tour-blocker").classList.remove("is-centered");
+  $("#tour-blocker").hidden = false;
+  $("#tour-highlight").hidden = true;
+  $("#tour-card").hidden = false;
+  showTourStep(0);
+}
+
+function tourNext() {
+  if (!tourActive) return;
+  if (tourIndex >= TOUR_STEPS.length - 1) {
+    endTour();
+    return;
+  }
+  showTourStep(tourIndex + 1);
+}
+
+function tourPrev() {
+  if (!tourActive || tourIndex <= 0) return;
+  showTourStep(tourIndex - 1);
+}
+
+function maybeStartTour() {
+  if (state.serverDown || tourActive || parseDetailHash() || tourSeen()) return;
+  setTimeout(() => {
+    if (!tourActive && !parseDetailHash() && !tourSeen() && !state.serverDown) startTour(false);
+  }, 500);
+}
+
+$("#tour-skip").addEventListener("click", endTour);
+$("#tour-prev").addEventListener("click", tourPrev);
+$("#tour-next").addEventListener("click", tourNext);
+$("#open-tour").addEventListener("click", () => startTour(true));
+document.addEventListener("keydown", (e) => {
+  if (!tourActive) return;
+  if (e.key === "Escape") {
+    e.preventDefault();
+    endTour();
+  } else if (e.key === "ArrowRight") {
+    e.preventDefault();
+    tourNext();
+  } else if (e.key === "ArrowLeft") {
+    e.preventDefault();
+    tourPrev();
+  }
+});
+window.addEventListener("resize", () => {
+  if (tourActive) positionTour();
 });
 
 /* ---------- 主题 ---------- */
@@ -1308,4 +2589,6 @@ document.addEventListener("visibilitychange", () => {
 
 tickTimers();
 setInterval(tickTimers, 1000);
-refreshAll().finally(schedulePoll);
+routeDetail();
+refreshAll().finally(schedulePoll).finally(maybeStartTour);
+setTimeout(maybeCheckUpdate, 2500);

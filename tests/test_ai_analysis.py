@@ -126,9 +126,13 @@ def test_db_ai_report_queue_and_knowledge(tmp_path):
 
 def test_ai_settings_validation(tmp_path):
     settings = Settings(Database(tmp_path / "app.db"))
-    settings.update({"ai_base_url": "http://127.0.0.1:3425/v1/", "ai_model": "m", "ai_api_key": "test"})
-    assert settings.get("ai_base_url") == "http://127.0.0.1:3425/v1"
-    for bad in ({"ai_base_url": "ftp://x"}, {"ai_transcribe_engine": "whisper"}):
+    assert settings.get("ai_auto_analyze") is False  # 默认不自动分析
+    assert settings.get("update_manifest_url").endswith("/update/latest.json")
+    settings.update({"ai_base_url": "http://127.0.0.1:8123/v1/", "ai_model": "m", "ai_api_key": "test"})
+    assert settings.get("ai_base_url") == "http://127.0.0.1:8123/v1"
+    settings.update({"update_manifest_url": "https://example.com/latest.json"})
+    assert settings.get("update_manifest_url") == "https://example.com/latest.json"
+    for bad in ({"ai_base_url": "ftp://x"}, {"ai_transcribe_engine": "whisper"}, {"update_manifest_url": "ftp://x"}):
         with pytest.raises(ValueError):
             settings.update(bad)
 

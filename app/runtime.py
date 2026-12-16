@@ -7,6 +7,7 @@ from .ai_analysis import AnalysisManager
 from .chat_capture import ChatCaptureManager
 from .db import Database
 from .douyin.client import DouyinClient
+from .maintenance import RetentionManager
 from .recorder import RecorderManager
 from .scheduler import Scheduler
 from .settings import Settings, app_home
@@ -24,6 +25,7 @@ class Runtime:
         self.recorders = RecorderManager(self.db, self.settings, self.client, chat_capture=self.chat_capture)
         self.scheduler = Scheduler(self.db, self.settings, self.client, self.recorders)
         self.analysis = AnalysisManager(self.db, self.settings)
+        self.retention = RetentionManager(self.db, self.settings)
 
     def apply_settings(self) -> None:
         self.client.configure(self.settings.get("proxy_mode"), self.settings.get("proxy_url"))
@@ -37,9 +39,11 @@ class Runtime:
             log.info("有 %d 个上次未完成的 AI 分析已重新排队", requeued)
         await self.scheduler.start()
         await self.analysis.start()
+        await self.retention.start()
         log.info("服务已启动，监控 %d 个主播", self.scheduler.streamer_count())
 
     async def shutdown(self) -> None:
+        await self.retention.stop()
         await self.scheduler.stop()
         await self.recorders.stop_all()
         await self.analysis.stop()

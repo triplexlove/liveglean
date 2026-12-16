@@ -1,26 +1,32 @@
 """HTTP API：本地界面用的增删改查，以及录像文件播放。只监听 127.0.0.1。"""
 from __future__ import annotations
 
+import asyncio
 from contextlib import asynccontextmanager
-from datetime import datetime
+from datetime import datetime, timedelta
+import shutil
 from pathlib import Path
 from typing import Annotated
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 
 import httpx
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from . import __version__
-from .ai_analysis import AnalysisError
+from .ai_analysis import AnalysisError, fetch_ai_models, test_ai_connection
 from .douyin.client import USER_AGENT
 from .douyin.errors import DouyinError
 from .douyin.resolve import resolve_target
+from .diagnostics import repair_environment, run_diagnostics
 from .douyin.room import ROOM_URL, fetch_room, preview_stream_url
+from .exports import build_batch_zip, build_recording_markdown, export_recording_filename
+from .finder import reveal_path
 from .runtime import Runtime
 from .scheduler import StreamerState
+from .updater import UpdateError, check_for_update
 from .util import describe_windows, parse_hhmm, windows_from_rows
 from .video_comments import fetch_video_comments, resolve_aweme_id
 
@@ -58,6 +64,26 @@ class AskIn(BaseModel):
     question: str = Field(min_length=1, max_length=500)
 
 
+class PruneIn(BaseModel):
+    days: int = Field(ge=1, le=3650)
+
+
+class AIModelsIn(BaseModel):
+    base_url: str = ""
+    api_key: str = ""
+
+
+class AITestIn(AIModelsIn):
+    model: str = ""
+
+
+class KnowledgeAskIn(BaseModel):
+    question: str = Field(min_length=1, max_length=500)
+    streamer_id: int | None = None
+    date_from: str = ""
+    date_to: str = ""
+
+
 def normalize_schedules(items: list[ScheduleIn]) -> list[dict]:
     """校验时段：HH:MM 格式，开始和结束不能相同。"""
     out = []
@@ -81,7 +107,7 @@ def create_app(rt: Runtime) -> FastAPI:
         finally:
             await rt.shutdown()
 
-    app = FastAPI(title="抖音直播定时录制", version=__version__, lifespan=lifespan, docs_url=None, redoc_url=None)
+    app = FastAPI(title="拾播", version=__version__, lifespan=lifespan, docs_url=None, redoc_url=None)
 
     @app.middleware("http")
     async def same_origin_guard(request: Request, call_next):
@@ -90,7 +116,11 @@ def create_app(rt: Runtime) -> FastAPI:
             origin = request.headers.get("origin")
             if origin and urlparse(origin).netloc != request.headers.get("host", ""):
                 return JSONResponse({"detail": "拒绝跨站请求"}, status_code=403)
-        return await call_next(request)
+        response = await call_next(request)
+        # 界面静态文件不做缓存：升级 App 后 WKWebView 必须立即拿到新版 HTML/JS/CSS
+        if request.method in ("GET", "HEAD") and not request.url.path.startswith("/api/"):
+            response.headers["Cache-Control"] = "no-store"
+        return response
 
     def get_streamer(streamer_id: int) -> dict:
         row = rt.db.get_streamer(streamer_id)
@@ -148,6 +178,7 @@ def create_app(rt: Runtime) -> FastAPI:
             **{k: v for k, v in rec.items() if k != "parts"},
             "ai_status": rec.get("ai_status") or "none",
             "ai_error": rec.get("ai_error"),
+            "video_cleaned": bool(rec.get("video_cleaned_at")),
             "file_exists": exists,
             "filename": path.name if path else None,
             "url": f"/api/recordings/{rec['id']}/file" if exists else None,
@@ -159,11 +190,75 @@ def create_app(rt: Runtime) -> FastAPI:
     async def health():
         return {"ok": True, "version": __version__}
 
+    @app.post("/api/ai/models")
+    async def ai_models(body: AIModelsIn):
+        base = (body.base_url or "").strip() or str(rt.settings.get("ai_base_url") or "")
+        try:
+            models = await fetch_ai_models(base, body.api_key)
+        except AnalysisError as e:
+            raise HTTPException(400, str(e)) from e
+        return {"models": models, "base_url": base}
+
+    @app.post("/api/ai/test")
+    async def ai_test(body: AITestIn):
+        base = (body.base_url or "").strip() or str(rt.settings.get("ai_base_url") or "")
+        model = (body.model or "").strip() or str(rt.settings.get("ai_model") or "")
+        try:
+            result = await test_ai_connection(base, model, body.api_key)
+        except AnalysisError as e:
+            raise HTTPException(400, str(e)) from e
+        return result
+
+    # ---------- 应用更新检查 ----------
+
+    @app.get("/api/update/check")
+    async def update_check():
+        try:
+            return await check_for_update(rt.settings)
+        except UpdateError as e:
+            raise HTTPException(502, str(e)) from e
+
+    # ---------- 环境检测与修复 ----------
+
+    @app.get("/api/diagnostics")
+    async def diagnostics(request: Request):
+        port = request.url.port
+        return await asyncio.to_thread(run_diagnostics, rt.db, rt.settings, port)
+
+    @app.post("/api/diagnostics/repair")
+    async def diagnostics_repair(request: Request):
+        port = request.url.port
+        repair = await asyncio.to_thread(repair_environment, rt.db, rt.settings)
+        report = await asyncio.to_thread(run_diagnostics, rt.db, rt.settings, port)
+        return {**report, "repaired": repair["actions"], "repair_errors": repair["errors"]}
+
     # ---------- 主播 ----------
 
     @app.get("/api/streamers")
     async def list_streamers():
         return [streamer_payload(row) for row in rt.db.list_streamers()]
+
+    @app.post("/api/streamers/check-all")
+    async def check_all_streamers():
+        """一键检测列表里的所有主播；只更新状态，绝不自动开始录制。"""
+        rows = rt.db.list_streamers()
+        if not rows:
+            return {"checked": 0, "live": 0, "errors": 0}
+        sem = asyncio.Semaphore(4)
+
+        async def check_one(row: dict) -> StreamerState | None:
+            async with sem:
+                try:
+                    return await rt.scheduler.check(row, auto_start=False)
+                except Exception:
+                    return rt.scheduler.state_of(row["id"])
+
+        states = [st for st in await asyncio.gather(*(check_one(r) for r in rows)) if st is not None]
+        return {
+            "checked": len(rows),
+            "live": sum(1 for st in states if st.live_status == "live"),
+            "errors": sum(1 for st in states if st.live_status == "error"),
+        }
 
     @app.post("/api/streamers", status_code=201)
     async def create_streamer(body: StreamerCreate):
@@ -255,6 +350,143 @@ def create_app(rt: Runtime) -> FastAPI:
     async def list_recordings(limit: int = 100, status: str | None = None):
         return [recording_payload(r) for r in rt.db.list_recordings(limit=min(limit, 500), status=status)]
 
+    @app.get("/api/library/recordings")
+    async def library_recordings(
+        q: str = "", streamer_id: int | None = None, ai_status: str = "", rec_status: str = "",
+        date_from: str = "", date_to: str = "", sort: str = "newest", limit: int = 20, offset: int = 0,
+    ):
+        """录像库分页列表：支持关键词、主播、日期、录制状态、AI 状态筛选与排序。"""
+        limit = min(max(int(limit), 1), 100)
+        offset = max(int(offset), 0)
+        items, total = rt.db.query_recordings(
+            q=q, streamer_id=streamer_id, ai_status=ai_status, rec_status=rec_status,
+            date_from=date_from, date_to=date_to, sort=sort, limit=limit, offset=offset,
+        )
+        return {
+            "items": [recording_payload(r) for r in items],
+            "total": total,
+            "limit": limit,
+            "offset": offset,
+            "has_more": offset + len(items) < total,
+        }
+
+    @app.get("/api/library/export-count")
+    async def export_library_count():
+        return {"count": len(rt.db.knowledge_recordings())}
+
+    @app.get("/api/library/export.md")
+    async def export_library_markdown(ids: str = ""):
+        """批量导出已有 AI 笔记/转写的录像为 Markdown zip（不传 ids 导出全部）。"""
+        id_list: list[int] = []
+        if ids.strip():
+            for part in ids.split(","):
+                part = part.strip()
+                if not part:
+                    continue
+                if not part.isdigit():
+                    raise HTTPException(400, "录像 ID 格式不正确")
+                id_list.append(int(part))
+        try:
+            data, count = build_batch_zip(rt.db, id_list or None)
+        except ValueError as e:
+            raise HTTPException(400, str(e)) from e
+        filename = f"douyin-notes-{datetime.now():%Y%m%d-%H%M}.zip"
+        return Response(
+            content=data, media_type="application/zip",
+            headers={"Content-Disposition": f'attachment; filename="{filename}"', "X-Export-Count": str(count)},
+        )
+
+    @app.post("/api/library/reveal")
+    async def reveal_library_folder():
+        """在访达中打开录像保存目录。"""
+        folder = rt.settings.output_dir()
+        if not folder.exists():
+            raise HTTPException(404, "录像保存目录不存在")
+        try:
+            await asyncio.to_thread(reveal_path, folder, False)
+        except RuntimeError as e:
+            raise HTTPException(400, f"无法打开访达：{e}") from e
+        return {"ok": True, "path": str(folder)}
+
+    def remove_recording_record(rec: dict, delete_file: bool) -> int:
+        """删除一条录像记录（及可选的文件），返回删掉的文件数。"""
+        rt.db.delete_recording(rec["id"])
+        removed = 0
+        if delete_file:
+            paths = [Path(p) for p in {*(rec.get("parts") or []), rec.get("file_path") or ""} if p]
+            out = rt.settings.output_dir().resolve()
+            for path in paths:
+                try:
+                    if path.exists():
+                        path.unlink()
+                        removed += 1
+                except OSError:
+                    pass
+            for folder in {p.parent for p in paths}:
+                try:
+                    cur = folder.resolve()
+                    # 只清理保存在录像目录下的空文件夹，避免误删别的目录
+                    if out not in cur.parents and cur != out:
+                        continue
+                    while cur != out and cur.exists() and not any(cur.iterdir()):
+                        cur.rmdir()
+                        cur = cur.parent
+                except OSError:
+                    pass
+        return removed
+
+    @app.get("/api/storage")
+    async def storage_summary():
+        """录像存储总览：总占用、按主播统计、磁盘剩余空间。"""
+        summary = rt.db.storage_summary()
+        out = rt.settings.output_dir()
+        disk_free = disk_total = None
+        try:
+            target = out if out.exists() else out.parent
+            usage = shutil.disk_usage(target)
+            disk_free, disk_total = usage.free, usage.total
+        except OSError:
+            pass
+        preview = rt.retention.preview()
+        retention = {
+            "enabled": bool(rt.settings.get("retention_enabled")),
+            "days": int(rt.settings.get("retention_days") or 30),
+            "last_at": rt.settings.get("retention_last_at") or "",
+            "last_freed_bytes": int(rt.settings.get("retention_last_freed_bytes") or 0),
+            "last_cleaned_count": int(rt.settings.get("retention_last_cleaned_count") or 0),
+            "pending_count": preview["pending_count"],
+            "pending_bytes": preview["pending_bytes"],
+        }
+        return {
+            **summary, "output_dir": str(out), "disk_free_bytes": disk_free,
+            "disk_total_bytes": disk_total, "retention": retention,
+        }
+
+    @app.post("/api/maintenance/cleanup-failed")
+    async def cleanup_failed():
+        """清理失败的录像记录及残留文件。"""
+        rows = rt.db.list_failed_recordings()
+        bytes_removed = sum(int(r.get("size_bytes") or 0) for r in rows)
+        for rec in rows:
+            remove_recording_record(rec, delete_file=True)
+        return {"removed": len(rows), "bytes": bytes_removed}
+
+    @app.post("/api/maintenance/prune")
+    async def prune_recordings(body: PruneIn):
+        """手动清理 N 天之前的已结束录像（不会动录制中的记录）。"""
+        cutoff = (datetime.now() - timedelta(days=body.days)).strftime("%Y-%m-%d")
+        rows = rt.db.list_recordings_before(cutoff)
+        bytes_removed = sum(int(r.get("size_bytes") or 0) for r in rows)
+        for rec in rows:
+            remove_recording_record(rec, delete_file=True)
+        return {"removed": len(rows), "bytes": bytes_removed, "before": cutoff}
+
+    @app.post("/api/maintenance/retention/run")
+    async def run_retention_now():
+        """立即执行一次到期视频清理（删除视频文件，保留笔记/转写文字）。"""
+        result = await asyncio.to_thread(rt.retention.run, True, True)
+        return result
+
     @app.get("/api/streamers/{streamer_id}/live.flv")
     async def live_preview(streamer_id: int):
         """把主播的低码率直播流转发成本地 FLV，供界面实时观看（不落盘）。"""
@@ -305,6 +537,49 @@ def create_app(rt: Runtime) -> FastAPI:
             raise HTTPException(404, "录像文件不存在")
         return FileResponse(path, media_type=MEDIA_TYPES.get(path.suffix, "application/octet-stream"))
 
+    @app.get("/api/recordings/{recording_id}/export.md")
+    async def export_recording_markdown(recording_id: int):
+        rec = rt.db.get_recording(recording_id)
+        if rec is None:
+            raise HTTPException(404, "录像记录不存在")
+        md = build_recording_markdown(rt.db, rec)
+        if md is None:
+            raise HTTPException(404, "这段录像还没有可导出的 AI 笔记或转写")
+        filename = export_recording_filename(rec)
+        quoted = quote(filename)
+        return Response(
+            content=md,
+            media_type="text/markdown; charset=utf-8",
+            headers={
+                "Content-Disposition": f"attachment; filename=\"recording-{recording_id}.md\"; filename*=UTF-8''{quoted}",
+                "X-Export-Filename": quoted,
+            },
+        )
+
+    @app.post("/api/recordings/{recording_id}/reveal")
+    async def reveal_recording(recording_id: int):
+        """在访达中定位录制的视频文件；已清理或不存在时返回错误。"""
+        rec = rt.db.get_recording(recording_id)
+        if rec is None:
+            raise HTTPException(404, "录像记录不存在")
+        candidates = [rec.get("file_path"), *(rec.get("parts") or [])]
+        target: Path | None = None
+        for raw in candidates:
+            if isinstance(raw, dict):
+                raw = raw.get("path")
+            if raw and Path(str(raw)).exists():
+                target = Path(str(raw))
+                break
+        if target is None:
+            if rec.get("video_cleaned_at"):
+                raise HTTPException(404, "视频文件已按保留策略清理，无法在访达中显示")
+            raise HTTPException(404, "录像文件不存在或已被移走")
+        try:
+            await asyncio.to_thread(reveal_path, target, True)
+        except RuntimeError as e:
+            raise HTTPException(400, f"无法打开访达：{e}") from e
+        return {"ok": True, "path": str(target)}
+
     @app.get("/api/recordings/{recording_id}/ai")
     async def get_recording_ai(recording_id: int):
         rec = rt.db.get_recording(recording_id)
@@ -313,6 +588,7 @@ def create_app(rt: Runtime) -> FastAPI:
         report = rt.db.get_ai_report(recording_id)
         transcript = rt.db.get_transcript(recording_id)
         return {
+            "recording": recording_payload(rec),
             "status": rec.get("ai_status") or "none",
             "error": rec.get("ai_error"),
             "progress": int(rec.get("ai_progress") or 0),
@@ -324,6 +600,18 @@ def create_app(rt: Runtime) -> FastAPI:
                 "segment_count": len(transcript.get("segments") or []),
             } if transcript else None,
             "questions": rt.db.list_recording_questions(recording_id),
+        }
+
+    @app.get("/api/recordings/{recording_id}/transcript")
+    async def get_recording_transcript(recording_id: int):
+        rec = rt.db.get_recording(recording_id)
+        if rec is None:
+            raise HTTPException(404, "录像记录不存在")
+        transcript = rt.db.get_transcript(recording_id)
+        return {
+            "segments": transcript.get("segments") or [] if transcript else [],
+            "engine": transcript.get("engine") if transcript else None,
+            "duration_sec": transcript.get("duration_sec") if transcript else None,
         }
 
     @app.post("/api/recordings/{recording_id}/ask")
@@ -391,6 +679,19 @@ def create_app(rt: Runtime) -> FastAPI:
         result = sorted(groups.values(), key=lambda x: (-x["count"], x["latest_at"]))
         return result[:200]
 
+    @app.post("/api/knowledge/ask")
+    async def ask_knowledge(body: KnowledgeAskIn):
+        """跨场知识库提问：默认全部已完成录像，可按主播/日期筛选，回答带可点击来源。"""
+        try:
+            return await rt.analysis.ask_knowledge(
+                body.question, streamer_id=body.streamer_id,
+                date_from=body.date_from.strip(), date_to=body.date_to.strip(),
+            )
+        except AnalysisError as e:
+            raise HTTPException(400, str(e)) from e
+        except Exception as e:
+            raise HTTPException(502, f"跨场提问失败：{e}") from e
+
     @app.post("/api/video-comments/fetch")
     async def fetch_video_comments_endpoint(body: VideoCommentIn):
         try:
@@ -415,18 +716,7 @@ def create_app(rt: Runtime) -> FastAPI:
             raise HTTPException(404, "录像记录不存在")
         if rec["status"] == "recording" and rec.get("streamer_id") in rt.recorders.sessions:
             raise HTTPException(409, "这段录像还在进行中，先停止录制")
-        rt.db.delete_recording(recording_id)
-        removed = 0
-        if delete_file:
-            # 转封装后 parts 只剩最终文件；没转封装时 parts 是各分片
-            paths = [Path(p) for p in {*(rec.get("parts") or []), rec.get("file_path") or ""} if p]
-            for path in paths:
-                if path.exists():
-                    path.unlink()
-                    removed += 1
-            for folder in {p.parent for p in paths}:
-                if folder.exists() and not any(folder.iterdir()):
-                    folder.rmdir()
+        removed = remove_recording_record(rec, delete_file=delete_file)
         return {"ok": True, "removed_files": removed}
 
     # ---------- 设置 ----------
@@ -440,6 +730,7 @@ def create_app(rt: Runtime) -> FastAPI:
             "ffmpeg_resolved": ffmpeg,
             "ffmpeg_ok": Path(ffmpeg).exists(),
             "output_dir_resolved": str(rt.settings.output_dir()),
+            "app_version": __version__,
         }
 
     @app.put("/api/settings")
