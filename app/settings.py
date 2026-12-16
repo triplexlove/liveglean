@@ -9,6 +9,9 @@ from .db import Database
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
+LEGACY_UPDATE_MANIFEST_URL = "https://raw.githubusercontent.com/triplexlove/liveglean/main/update/latest.json"
+DEFAULT_UPDATE_MANIFEST_URL = "https://gh-proxy.com/" + LEGACY_UPDATE_MANIFEST_URL
+
 
 def app_home() -> Path:
     """运行数据目录：默认是项目目录；打包后的 App 用 DOUYIN_RECORDER_HOME 指到用户的应用数据目录。"""
@@ -33,7 +36,7 @@ DEFAULT_SETTINGS: dict = {
     "proxy_url": "",  # proxy_mode = custom 时使用，例如 http://127.0.0.1:7897
     "notify": True,  # 开播 / 录制结束时发 macOS 通知
     "ffmpeg_path": "",  # 留空 → 自动查找
-    "update_manifest_url": "https://raw.githubusercontent.com/triplexlove/liveglean/main/update/latest.json",  # 更新检查地址
+    "update_manifest_url": DEFAULT_UPDATE_MANIFEST_URL,  # 更新检查地址（默认走 gh-proxy 镜像，失败自动回退）
     "retention_enabled": True,  # 默认开启：自动清理到期视频文件释放磁盘（保留笔记/转写文字）
     "retention_days": 30,  # 保留最近 N 天的视频文件
     "retention_last_at": "",  # 内部记录：上次清理时间
@@ -98,6 +101,9 @@ class Settings:
     def __init__(self, db: Database) -> None:
         self._db = db
         self._data = {**DEFAULT_SETTINGS, **db.get_settings()}
+        # 旧版本保存过的 GitHub 直连默认地址自动迁移到默认镜像，避免继续超时
+        if self._data.get("update_manifest_url") == LEGACY_UPDATE_MANIFEST_URL:
+            self._data["update_manifest_url"] = DEFAULT_UPDATE_MANIFEST_URL
 
     def all(self) -> dict:
         return dict(self._data)

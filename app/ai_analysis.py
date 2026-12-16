@@ -794,10 +794,12 @@ class AnalysisManager:
 
     async def _process(self, rec: dict) -> None:
         rid = int(rec["id"])
+        if not self.settings.get("ai_enabled"):
+            log.info("AI 学习笔记已关闭，取消排队任务：录像 #%s", rid)
+            self.db.set_ai_status(rid, "none", None, progress=0, stage="")
+            return
         log.info("开始 AI 分析：录像 #%s 《%s》", rid, rec.get("title") or "")
         try:
-            if not self.settings.get("ai_enabled"):
-                raise AnalysisError("AI 功能已关闭")
             path = Path(rec.get("file_path") or "")
             if not rec.get("file_path") or not path.exists():
                 raise AnalysisError("录像文件不存在")

@@ -436,6 +436,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         if window.isMiniaturized { window.deminiaturize(nil) }
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
+        notifyWebResume()
+    }
+
+    private func notifyWebResume() {
+        webView?.evaluateJavaScript("window.dispatchEvent(new Event('liveglean:resume'))", completionHandler: nil)
+    }
+
+    func applicationDidBecomeActive(_ notification: Notification) {
+        notifyWebResume()
     }
 
     func windowShouldClose(_ sender: NSWindow) -> Bool {

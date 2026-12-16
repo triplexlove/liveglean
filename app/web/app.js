@@ -91,6 +91,8 @@ const state = {
   serverDown: false,
 };
 
+let startupFlowReady = false;
+
 const library = {
   filters: { q: "", streamer_id: "", ai_status: "", from: "", to: "", sort: "newest", rec_status: "all" },
   total: 0,
@@ -194,6 +196,7 @@ async function refreshAll() {
     return;
   }
   state.serverDown = false;
+  if (startupFlowReady) armUpdateChecksAfterStartup();
 }
 
 let pollTimer = null;
@@ -469,6 +472,80 @@ const settingsDialog = $("#settings-dialog");
 const liveDialog = $("#live-dialog");
 const knowledgeDialog = $("#knowledge-dialog");
 const confirmDialog = $("#confirm-dialog");
+const updateDialog = $("#update-dialog");
+
+let settingsTab = "record";
+let settingsDirty = false;
+
+function setSettingsDirty(dirty) {
+  settingsDirty = !!dirty;
+  const el = $("#settings-save-state");
+  if (!el) return;
+  el.textContent = settingsDirty ? "有未保存的修改" : "没有未保存的修改";
+  el.classList.toggle("is-dirty", settingsDirty);
+}
+
+function switchSettingsTab(tab) {
+  settingsTab = tab;
+  document.querySelectorAll("#settings-tabs button").forEach((b) => {
+    const active = b.dataset.stab === tab;
+    b.classList.toggle("is-active", active);
+    b.setAttribute("aria-selected", active ? "true" : "false");
+  });
+  document.querySelectorAll("#settings-form .settings-panel").forEach((p) => {
+    p.hidden = p.dataset.spanel !== tab;
+  });
+  const scroll = $("#settings-scroll");
+  if (scroll) scroll.scrollTop = 0;
+}
+
+async function ensureAiAnalysisReady() {
+  let info;
+  try {
+    info = await api("/api/settings");
+  } catch (err) {
+    toast(err.message, "error");
+    return false;
+  }
+  const enabled = !!info.ai_enabled;
+  const configured = !!(String(info.ai_base_url || "").trim() && String(info.ai_model || "").trim());
+  if (enabled && configured) return true;
+  const go = await confirmDialogAsk({
+    title: enabled ? "AI 配置还没完成" : "AI 学习笔记未启用",
+    message: enabled
+      ? "还需要填写 AI 接口地址和模型，点「去设置」继续配置，配置好后就能生成 AI 笔记。"
+      : "请先在设置里启用 AI 学习笔记并填好接口和模型，再回来生成笔记和问答。",
+    ok: "去设置",
+    tone: "primary",
+  });
+  if (go) {
+    settingsTab = "ai";
+    await openSettings();
+  }
+  return false;
+}
+
+function syncSettingsDependentFields() {
+  const f = $("#settings-form").elements;
+  const proxyField = $("#proxy-url-field");
+  if (proxyField) proxyField.hidden = f.proxy_mode.value !== "custom";
+  if (f.retention_days) f.retention_days.disabled = !f.retention_enabled.checked;
+}
+
+async function requestCloseSettings() {
+  if (!settingsDialog.open) return;
+  if (settingsDirty) {
+    const ok = await confirmDialogAsk({
+      title: "放弃未保存的修改？",
+      message: "设置还没有保存，关闭后本次修改会丢失。",
+      ok: "放弃修改",
+    });
+    if (!ok) return;
+  }
+  settingsDirty = false;
+  setSettingsDirty(false);
+  closeDialog(settingsDialog);
+}
 
 function closeDialog(dialog) {
   if (!dialog || !dialog.open || dialog.classList.contains("is-closing")) return;
@@ -485,15 +562,25 @@ document.querySelectorAll("[data-close]").forEach((btn) =>
 document.addEventListener("cancel", (e) => {
   if (e.target instanceof HTMLDialogElement) {
     e.preventDefault();
+    if (e.target === settingsDialog) {
+      requestCloseSettings();
+      return;
+    }
+    if (e.target === updateDialog) {
+      snoozeCurrentUpdate();
+      return;
+    }
     closeDialog(e.target);
   }
 }, true);
 
 let confirmResolve = null;
-function confirmDialogAsk({ title, message, ok = "删除", extra = "" }) {
+function confirmDialogAsk({ title, message, ok = "删除", extra = "", tone = "danger" }) {
   $("#confirm-title").textContent = title;
   $("#confirm-message").textContent = message;
-  $("#confirm-ok").textContent = ok;
+  const okBtn = $("#confirm-ok");
+  okBtn.textContent = ok;
+  okBtn.className = `btn ${tone === "primary" ? "btn-primary" : "btn-danger"}`;
   $("#confirm-extra").innerHTML = extra;
   confirmDialog.returnValue = "";
   confirmDialog.showModal();
@@ -510,6 +597,116 @@ confirmDialog.addEventListener("close", () => {
   confirmResolve = null;
   resolve?.(confirmDialog.returnValue === "ok");
 });
+
+/* ---------- 旧版 App 迁移提示 ---------- */
+
+const legacyAppDialog = $("#legacy-app-dialog");
+let legacyRemoving = false;
+
+function renderLegacyApps(apps) {
+  $("#legacy-app-list").innerHTML = (apps || []).map((app) => `
+    <div class="legacy-app-item">
+      <div class="legacy-app-meta">
+        <b>${esc(app.name || "直播录制.app")}</b>
+        ${app.version ? `<span class="legacy-app-ver">版本 ${esc(app.version)}</span>` : ""}
+      </div>
+      <code class="legacy-app-path">${esc(app.path || "")}</code>
+    </div>`).join("");
+}
+
+function showLegacyResult(ok, title, detail) {
+  const result = $("#legacy-app-result");
+  result.hidden = false;
+  result.className = `legacy-app-result ${ok ? "is-ok" : "is-error"}`;
+  result.innerHTML = `<div><b>${esc(title)}</b>${detail ? `<span>${esc(detail)}</span>` : ""}</div>`;
+}
+
+function resetLegacyDialog() {
+  $("#legacy-app-body").hidden = false;
+  const result = $("#legacy-app-result");
+  result.hidden = true;
+  result.className = "legacy-app-result";
+  result.innerHTML = "";
+  const remove = $("#legacy-app-remove");
+  remove.hidden = false;
+  remove.disabled = false;
+  remove.classList.remove("is-loading");
+  remove.textContent = "移除旧版 App";
+  delete remove.dataset.idleLabel;
+  const later = $("#legacy-app-later");
+  later.hidden = false;
+  later.disabled = false;
+  $("#legacy-app-done").hidden = true;
+}
+
+function openLegacyAppDialog(info) {
+  resetLegacyDialog();
+  renderLegacyApps(info.apps || []);
+  if (!legacyAppDialog.open) legacyAppDialog.showModal();
+}
+
+async function removeLegacyApps() {
+  if (legacyRemoving) return;
+  legacyRemoving = true;
+  const remove = $("#legacy-app-remove");
+  const later = $("#legacy-app-later");
+  later.disabled = true;
+  setBtnLoading(remove, true, "正在移除…");
+  try {
+    const res = await api("/api/legacy-app/remove", { method: "POST" });
+    const removed = res.removed || [];
+    const errors = res.errors || [];
+    const remaining = res.remaining || [];
+    if (!errors.length && !remaining.length) {
+      const names = removed.map((item) => item.name).filter(Boolean).join("、") || "直播录制.app";
+      showLegacyResult(true, `已移除旧版「${names}」`, "旧版 App 已移到废纸篓；你的设置、主播、录像、转写和 AI 笔记都完整保留。");
+      $("#legacy-app-body").hidden = true;
+      remove.hidden = true;
+      later.hidden = true;
+      const done = $("#legacy-app-done");
+      done.hidden = false;
+      done.focus();
+      return;
+    }
+    const detail = (errors.map((item) => item.message).filter(Boolean).join("；") || "还有旧版 App 没能移除") +
+      "。可以点「重试移除」，或在访达里把旧版 App 拖到废纸篓。";
+    if (removed.length) showLegacyResult(false, "部分旧版 App 已移除", detail);
+    else showLegacyResult(false, "没能移除旧版 App", detail);
+    setBtnLoading(remove, false);
+    remove.textContent = "重试移除";
+    delete remove.dataset.idleLabel;
+    later.disabled = false;
+  } catch (err) {
+    showLegacyResult(false, "移除失败", `${err.message}。可以点「重试移除」，或在访达里把旧版 App 拖到废纸篓。`);
+    setBtnLoading(remove, false);
+    remove.textContent = "重试移除";
+    delete remove.dataset.idleLabel;
+    later.disabled = false;
+  } finally {
+    legacyRemoving = false;
+  }
+}
+
+$("#legacy-app-remove").addEventListener("click", removeLegacyApps);
+$("#legacy-app-later").addEventListener("click", () => closeDialog(legacyAppDialog));
+$("#legacy-app-done").addEventListener("click", () => closeDialog(legacyAppDialog));
+legacyAppDialog.addEventListener("close", () => {
+  legacyRemoving = false;
+  maybeStartTour();
+  armUpdateChecksAfterStartup();
+});
+
+async function maybeCheckLegacyApp() {
+  if (state.serverDown) return false;
+  try {
+    const info = await api("/api/legacy-app");
+    if (!info?.found || !(info.apps || []).length) return false;
+    openLegacyAppDialog(info);
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 /* ---------- 添加主播 ---------- */
 
@@ -829,6 +1026,7 @@ $("#recordings").addEventListener("click", async (e) => {
   } else if (action === "ai-report") {
     openDetail(id);
   } else if (action === "ai-analyze") {
+    if (!(await ensureAiAnalysisReady())) return;
     try {
       await api(`/api/recordings/${id}/analyze`, { method: "POST" });
       state.lastRecordings = "";
@@ -1051,6 +1249,7 @@ function fillAiModelOptions(models, preferred = "") {
     if (suggestion) {
       value = suggestion;
       input.value = suggestion;
+      setSettingsDirty(true);
     }
   }
   sel.innerHTML = '<option value="">从接口返回的模型列表选择…</option>' +
@@ -1101,10 +1300,32 @@ async function openSettings() {
     `保存目录：<span class="tnum">${esc(info.output_dir_resolved)}</span>`,
     `ffmpeg：<span class="tnum">${esc(info.ffmpeg_resolved)}</span>`,
   ].join(" · ");
+  setSettingsDirty(false);
+  syncSettingsDependentFields();
+  switchSettingsTab(settingsTab || "record");
   settingsDialog.showModal();
 }
 
 $("#open-settings").addEventListener("click", openSettings);
+
+$("#settings-tabs").addEventListener("click", (e) => {
+  const btn = e.target.closest("[data-stab]");
+  if (btn) switchSettingsTab(btn.dataset.stab);
+});
+$("#settings-form").addEventListener("input", (e) => {
+  setSettingsDirty(true);
+  if (["proxy_mode", "retention_enabled"].includes(e.target?.name)) syncSettingsDependentFields();
+});
+$("#settings-form").addEventListener("change", (e) => {
+  setSettingsDirty(true);
+  if (["proxy_mode", "retention_enabled"].includes(e.target?.name)) syncSettingsDependentFields();
+});
+$("#settings-cancel").addEventListener("click", requestCloseSettings);
+settingsDialog.addEventListener("close", () => {
+  settingsDirty = false;
+  setSettingsDirty(false);
+});
+$("#settings-open-diagnostics").addEventListener("click", () => openDiagnostics());
 
 function applyAiPreset(baseUrl, label) {
   const f = $("#settings-form").elements;
@@ -1114,6 +1335,7 @@ function applyAiPreset(baseUrl, label) {
   $("#s-ai-model-select").innerHTML = '<option value="">点「获取模型」从接口加载可用模型</option>';
   $("#s-ai-model-select").value = "";
   setAiHint(`已填入 ${label} 接口地址并清空旧模型。接着填好 API Key，点「获取模型」从接口返回的列表选择模型，再点「测试连接」。`, "");
+  setSettingsDirty(true);
 }
 
 $("#ai-use-deepseek").addEventListener("click", () => applyAiPreset(DEEPSEEK_BASE_URL, "DeepSeek"));
@@ -1203,6 +1425,8 @@ $("#settings-form").addEventListener("submit", async (e) => {
   };
   try {
     await api("/api/settings", { method: "PUT", body });
+    settingsDirty = false;
+    setSettingsDirty(false);
     closeDialog(settingsDialog);
     toast("设置已保存", "success");
   } catch (err) {
@@ -1210,11 +1434,27 @@ $("#settings-form").addEventListener("submit", async (e) => {
   }
 });
 
-/* ---------- 应用更新检查（轻量版） ---------- */
+/* ---------- 应用更新检查 ---------- */
 
 let latestUpdateInfo = null;
-const UPDATE_LAST_CHECK_KEY = ["douyin", "update-check-v1"].join("-");
+const UPDATE_LAST_CHECK_KEY = ["douyin", "update-check-v2"].join("-");
 const UPDATE_IGNORED_VERSION_KEY = "douyin-update-ignored-version";
+const UPDATE_INTERVAL_MS = 24 * 60 * 60 * 1000;
+const UPDATE_FAILURE_RETRY_MS = 60 * 60 * 1000;
+const UPDATE_SNOOZE_MS = 24 * 60 * 60 * 1000;
+const UPDATE_TIMER_MS = 10 * 60 * 1000;
+const UPDATE_PROMPT_RETRY_MS = 2000;
+
+let updateCheckInFlight = null;
+let updateChecksArmed = false;
+let updateTimerStarted = false;
+let hasUpdateNotice = false;
+let updateSnooze = null;
+let updateSnoozeTimer = null;
+let updatePromptRetryTimer = null;
+let updatePromptedVersion = "";
+
+const cleanVersion = (v) => String(v || "").trim().replace(/^v/i, "");
 
 function openExternal(url) {
   if (!url) return;
@@ -1232,28 +1472,304 @@ function updateDownloadUrl(info) {
   return info?.download_url || info?.release_url || "";
 }
 
+function setBtnLoading(btn, loading, text = "处理中…") {
+  if (!btn) return;
+  const label = btn.querySelector(".btn-label");
+  if (loading) {
+    btn.dataset.idleLabel = label ? label.textContent : btn.textContent.trim();
+    btn.classList.add("is-loading");
+    btn.disabled = true;
+    if (label) label.textContent = text;
+    else btn.textContent = text;
+  } else {
+    btn.classList.remove("is-loading");
+    btn.disabled = false;
+    if (label) label.textContent = btn.dataset.idleLabel || label.textContent;
+    else btn.textContent = btn.dataset.idleLabel || "";
+  }
+}
+
+function readUpdateCheckState() {
+  try {
+    const raw = localStorage.getItem(UPDATE_LAST_CHECK_KEY);
+    if (raw) {
+      const obj = JSON.parse(raw);
+      if (obj && typeof obj === "object") {
+        return {
+          at: Number(obj.at || 0),
+          failedAt: Number(obj.failedAt || 0),
+          version: String(obj.version || ""),
+        };
+      }
+    }
+  } catch {}
+  return { at: 0, failedAt: 0, version: "" };
+}
+
+function writeUpdateCheckState(state) {
+  try { localStorage.setItem(UPDATE_LAST_CHECK_KEY, JSON.stringify(state)); } catch {}
+}
+
+function readIgnoredUpdateVersion() {
+  try { return localStorage.getItem(UPDATE_IGNORED_VERSION_KEY) || ""; } catch { return ""; }
+}
+
+function writeIgnoredUpdateVersion(version) {
+  try {
+    if (version) localStorage.setItem(UPDATE_IGNORED_VERSION_KEY, String(version));
+    else localStorage.removeItem(UPDATE_IGNORED_VERSION_KEY);
+  } catch {}
+}
+
+function isUpdateVersionIgnored(version) {
+  return !!version && readIgnoredUpdateVersion() === String(version);
+}
+
+function isUpdateCheckDue() {
+  const st = readUpdateCheckState();
+  if (st.failedAt > st.at) return Date.now() - st.failedAt >= UPDATE_FAILURE_RETRY_MS;
+  return Date.now() - st.at >= UPDATE_INTERVAL_MS;
+}
+
+async function fetchUpdateInfo() {
+  if (updateCheckInFlight) return updateCheckInFlight;
+  const request = (async () => {
+    try {
+      const info = await api("/api/update/check");
+      latestUpdateInfo = info;
+      const prev = readUpdateCheckState();
+      writeUpdateCheckState({
+        at: Date.now(),
+        failedAt: 0,
+        version: String(info.current_version || prev.version || ""),
+      });
+      return info;
+    } catch (err) {
+      const prev = readUpdateCheckState();
+      writeUpdateCheckState({ at: prev.at, failedAt: Date.now(), version: prev.version });
+      throw err;
+    }
+  })();
+  updateCheckInFlight = request;
+  try { return await request; } finally {
+    if (updateCheckInFlight === request) updateCheckInFlight = null;
+  }
+}
+
+function refreshUpdateButtonLabel() {
+  const btn = $("#open-update");
+  if (!btn || btn.classList.contains("is-loading")) return;
+  const label = btn.querySelector(".btn-label");
+  if (label) label.textContent = hasUpdateNotice ? "有新版本" : "检查更新";
+}
+
+function setUpdateIndicator(on) {
+  hasUpdateNotice = !!on;
+  const btn = $("#open-update");
+  if (btn) {
+    btn.classList.toggle("has-update", hasUpdateNotice);
+    btn.title = hasUpdateNotice ? "发现新版本，点击查看" : "检查是否有新版本";
+  }
+  const dot = $("#update-dot");
+  if (dot) dot.hidden = !hasUpdateNotice;
+  refreshUpdateButtonLabel();
+}
+
+function showUpdateBanner(info) {
+  const version = cleanVersion(info?.latest_version);
+  if (!version) return;
+  $("#update-banner-version").textContent = `v${version}`;
+  $("#update-banner").hidden = false;
+  setUpdateIndicator(true);
+}
+
+function hideUpdateBanner() {
+  const banner = $("#update-banner");
+  if (banner) banner.hidden = true;
+  setUpdateIndicator(false);
+}
+
+function clearUpdateSnooze() {
+  updateSnooze = null;
+  clearTimeout(updateSnoozeTimer);
+  updateSnoozeTimer = null;
+}
+
+function setUpdateSnooze(version, ms = UPDATE_SNOOZE_MS) {
+  clearTimeout(updateSnoozeTimer);
+  updateSnoozeTimer = null;
+  updateSnooze = version ? { version: String(version), until: Date.now() + ms } : null;
+  if (!updateSnooze) return;
+  const delay = Math.min(Math.max(0, ms), 2147483647);
+  updateSnoozeTimer = setTimeout(() => {
+    updateSnoozeTimer = null;
+    updateSnooze = null;
+    const info = latestUpdateInfo;
+    if (!info?.update_available) return;
+    if (isUpdateVersionIgnored(info.latest_version)) return;
+    updatePromptedVersion = "";
+    promptUpdateModalWhenIdle(info);
+  }, delay);
+}
+
+function ignoreUpdateVersion(version) {
+  const v = String(version || "");
+  if (!v) return;
+  writeIgnoredUpdateVersion(v);
+  clearUpdateSnooze();
+  clearTimeout(updatePromptRetryTimer);
+  updatePromptRetryTimer = null;
+  hideUpdateBanner();
+}
+
+function openUpdateDialog(info) {
+  if (!info?.update_available) return;
+  latestUpdateInfo = info;
+  updatePromptedVersion = String(info.latest_version || "");
+  clearTimeout(updatePromptRetryTimer);
+  updatePromptRetryTimer = null;
+  const version = cleanVersion(info.latest_version);
+  $("#update-dialog-version").textContent = version ? `v${version}` : "";
+  const current = [];
+  if (info.current_version) current.push(`当前版本 ${cleanVersion(info.current_version)}`);
+  if (info.published_at) current.push(`发布于 ${String(info.published_at).slice(0, 10)}`);
+  const currentEl = $("#update-dialog-current");
+  currentEl.textContent = current.join(" · ");
+  currentEl.hidden = current.length === 0;
+  const notes = String(info.notes || "").trim();
+  $("#update-dialog-notes").textContent = notes || "请点击「下载更新」前往发布页查看更新说明。";
+  const url = updateDownloadUrl(info);
+  const dl = $("#update-dialog-download");
+  dl.disabled = !url;
+  dl.title = url ? "" : "暂时没有可用的下载地址";
+  $("#update-dialog-ignore").disabled = false;
+  $("#update-dialog-later").disabled = false;
+  showUpdateBanner(info);
+  if (!updateDialog.open) updateDialog.showModal();
+  dl.focus();
+}
+
+function snoozeCurrentUpdate() {
+  if (!updateDialog.open) return;
+  const info = latestUpdateInfo;
+  if (info?.latest_version) {
+    const version = String(info.latest_version);
+    if (readIgnoredUpdateVersion() === version) writeIgnoredUpdateVersion("");
+    setUpdateSnooze(version);
+  }
+  closeDialog(updateDialog);
+}
+
+function promptUpdateModalWhenIdle(info) {
+  clearTimeout(updatePromptRetryTimer);
+  updatePromptRetryTimer = null;
+  if (!info?.update_available) return;
+  if (isUpdateVersionIgnored(info.latest_version)) return;
+  if (document.hidden) return;
+  if (updateDialog.open) return;
+  if (updateSnooze && updateSnooze.version === String(info.latest_version) && Date.now() < updateSnooze.until) {
+    if (!updateSnoozeTimer) setUpdateSnooze(info.latest_version, updateSnooze.until - Date.now());
+    return;
+  }
+  if (tourActive || legacyAppDialog.open || document.querySelector("dialog[open]")) {
+    updatePromptRetryTimer = setTimeout(() => {
+      updatePromptRetryTimer = null;
+      if (!latestUpdateInfo?.update_available || updateDialog.open) return;
+      promptUpdateModalWhenIdle(latestUpdateInfo);
+    }, UPDATE_PROMPT_RETRY_MS);
+    return;
+  }
+  openUpdateDialog(info);
+}
+
+function promptIfPendingUpdate() {
+  if (state.serverDown || document.hidden || tourActive || legacyAppDialog.open) return;
+  const info = latestUpdateInfo;
+  if (!info?.update_available) return;
+  if (isUpdateVersionIgnored(info.latest_version)) return;
+  if (updateSnooze) return;
+  if (updatePromptedVersion === String(info.latest_version)) return;
+  promptUpdateModalWhenIdle(info);
+}
+
+async function autoCheckUpdate({ startup = false, force = false } = {}) {
+  if (state.serverDown) return null;
+  if (!force && !isUpdateCheckDue()) return null;
+  try {
+    const info = await fetchUpdateInfo();
+    if (!info.update_available) {
+      hideUpdateBanner();
+      return info;
+    }
+    if (isUpdateVersionIgnored(info.latest_version)) {
+      hideUpdateBanner();
+      return info;
+    }
+    showUpdateBanner(info);
+    updatePromptedVersion = "";
+    if (updateSnooze && updateSnooze.version === String(info.latest_version)) {
+      if (Date.now() < updateSnooze.until) {
+        if (!updateSnoozeTimer) setUpdateSnooze(info.latest_version, updateSnooze.until - Date.now());
+        return info;
+      }
+      clearUpdateSnooze();
+    }
+    promptUpdateModalWhenIdle(info);
+    return info;
+  } catch {
+    // 自动检查失败时静默，按重试间隔再查，不打扰使用
+    return null;
+  }
+}
+
+function startUpdateTimer() {
+  if (updateTimerStarted) return;
+  updateTimerStarted = true;
+  setInterval(() => {
+    if (!updateChecksArmed || state.serverDown || document.hidden || tourActive || legacyAppDialog.open || updateDialog.open) return;
+    if (isUpdateCheckDue()) autoCheckUpdate({ startup: false });
+  }, UPDATE_TIMER_MS);
+}
+
+function armUpdateChecksAfterStartup() {
+  if (updateChecksArmed || state.serverDown) return;
+  if (legacyAppDialog.open || tourActive) return;
+  if (!parseDetailHash() && !tourSeen()) return; // 等新手引导结束后再检查
+  updateChecksArmed = true;
+  startUpdateTimer();
+  autoCheckUpdate({ startup: true, force: true });
+}
+
+function resumeUpdateChecks() {
+  if (!updateChecksArmed || state.serverDown || document.hidden || tourActive || legacyAppDialog.open) return;
+  if (updateDialog.open) return;
+  if (isUpdateCheckDue()) autoCheckUpdate({ startup: false });
+  else promptIfPendingUpdate();
+}
+
 $("#settings-check-update").addEventListener("click", async () => {
   const btn = $("#settings-check-update");
   const status = $("#settings-update-status");
   const notes = $("#settings-update-notes");
   const dl = $("#settings-download-update");
-  btn.disabled = true;
-  btn.textContent = "检查中…";
+  setBtnLoading(btn, true, "检查中…");
   status.classList.remove("is-ok", "is-error");
   notes.hidden = true;
   dl.hidden = true;
   try {
-    const info = await api("/api/update/check");
-    latestUpdateInfo = info;
+    const info = await fetchUpdateInfo();
     if (info.update_available) {
-      status.textContent = `发现新版本 ${info.latest_version}（当前 ${info.current_version}）`;
+      const version = String(info.latest_version || "");
+      if (readIgnoredUpdateVersion() === version) writeIgnoredUpdateVersion("");
+      if (updateSnooze && updateSnooze.version === version) clearUpdateSnooze();
+      status.textContent = `发现新版本 v${cleanVersion(version)}（当前 ${cleanVersion(info.current_version)}）`;
       status.classList.add("is-ok");
       notes.textContent = info.notes || "点击「下载更新」打开下载页面。";
       notes.hidden = !notes.textContent;
       dl.hidden = !updateDownloadUrl(info);
-      $("#update-banner-version").textContent = info.latest_version;
-      $("#update-banner").hidden = false;
+      showUpdateBanner(info);
     } else {
+      hideUpdateBanner();
       status.textContent = `已是最新版本（${info.current_version}）`;
       status.classList.add("is-ok");
     }
@@ -1263,8 +1779,7 @@ $("#settings-check-update").addEventListener("click", async () => {
     notes.textContent = "检查失败不影响正常使用；可稍后重试，或在上面更换更新检查地址。";
     notes.hidden = false;
   } finally {
-    btn.disabled = false;
-    btn.textContent = "检查新版本";
+    setBtnLoading(btn, false);
   }
 });
 
@@ -1273,39 +1788,49 @@ $("#settings-download-update").addEventListener("click", () => {
   if (url) openExternal(url);
 });
 
+$("#open-update").addEventListener("click", async (e) => {
+  const btn = e.currentTarget;
+  setBtnLoading(btn, true, "检查中…");
+  try {
+    const info = await fetchUpdateInfo();
+    if (info.update_available) {
+      const version = String(info.latest_version || "");
+      if (readIgnoredUpdateVersion() === version) writeIgnoredUpdateVersion("");
+      if (updateSnooze && updateSnooze.version === version) clearUpdateSnooze();
+      openUpdateDialog(info);
+    } else {
+      hideUpdateBanner();
+      toast(`已是最新版本（${info.current_version}）`, "success");
+    }
+  } catch (err) {
+    toast(err.message, "error");
+  } finally {
+    setBtnLoading(btn, false);
+    refreshUpdateButtonLabel();
+  }
+});
+
 $("#update-banner-download").addEventListener("click", () => {
   const url = updateDownloadUrl(latestUpdateInfo);
   if (url) openExternal(url);
 });
 $("#update-banner-dismiss").addEventListener("click", () => {
-  $("#update-banner").hidden = true;
-  if (latestUpdateInfo?.latest_version) {
-    try { localStorage.setItem(UPDATE_IGNORED_VERSION_KEY, latestUpdateInfo.latest_version); } catch {}
-  }
+  ignoreUpdateVersion(latestUpdateInfo?.latest_version);
 });
 
-async function maybeCheckUpdate() {
-  if (state.serverDown || parseDetailHash()) return;
-  let last = 0;
-  let ignored = "";
-  try {
-    last = Number(localStorage.getItem(UPDATE_LAST_CHECK_KEY) || 0);
-    ignored = localStorage.getItem(UPDATE_IGNORED_VERSION_KEY) || "";
-  } catch {}
-  if (Date.now() - last < 24 * 3600 * 1000) return;
-  try {
-    const info = await api("/api/update/check");
-    latestUpdateInfo = info;
-    try { localStorage.setItem(UPDATE_LAST_CHECK_KEY, String(Date.now())); } catch {}
-    if (!info.update_available) return;
-    if (ignored && ignored === info.latest_version) return;
-    if (tourActive) return;
-    $("#update-banner-version").textContent = info.latest_version;
-    $("#update-banner").hidden = false;
-  } catch {
-    // 自动检查失败时静默，不打扰使用；用户可在设置里手动检查
-  }
-}
+$("#update-dialog-download").addEventListener("click", () => {
+  const url = updateDownloadUrl(latestUpdateInfo);
+  if (url) openExternal(url);
+  closeDialog(updateDialog);
+});
+$("#update-dialog-later").addEventListener("click", snoozeCurrentUpdate);
+$("#update-dialog-ignore").addEventListener("click", () => {
+  ignoreUpdateVersion(latestUpdateInfo?.latest_version);
+  closeDialog(updateDialog);
+});
+
+window.addEventListener("liveglean:resume", resumeUpdateChecks);
+window.addEventListener("focus", resumeUpdateChecks);
 
 /* ---------- 环境检测与修复 ---------- */
 
@@ -1380,10 +1905,6 @@ async function openDiagnostics() {
 }
 
 $("#open-diagnostics").addEventListener("click", openDiagnostics);
-$("#open-diagnostics-from-settings").addEventListener("click", () => {
-  if (settingsDialog.open) settingsDialog.close();
-  openDiagnostics();
-});
 $("#diagnostics-refresh").addEventListener("click", loadDiagnostics);
 $("#diagnostics-repair").addEventListener("click", async () => {
   const btn = $("#diagnostics-repair");
@@ -1907,6 +2428,7 @@ $("#detail-play").addEventListener("click", () => seekDetail(0));
 $("#detail-open-knowledge").addEventListener("click", () => $("#open-knowledge").click());
 $("#detail-reanalyze").addEventListener("click", async () => {
   if (!detailCurrent) return;
+  if (!(await ensureAiAnalysisReady())) return;
   const id = detailCurrent.rec.id;
   try {
     await api(`/api/recordings/${id}/analyze`, { method: "POST" });
@@ -2490,6 +3012,7 @@ function endTour() {
   $("#tour-blocker").hidden = true;
   $("#tour-highlight").hidden = true;
   $("#tour-card").hidden = true;
+  armUpdateChecksAfterStartup();
 }
 
 function startTour(force = false) {
@@ -2584,11 +3107,21 @@ document.addEventListener("error", (e) => {
 }, true);
 
 document.addEventListener("visibilitychange", () => {
-  if (!document.hidden) refreshAll();
+  if (!document.hidden) {
+    refreshAll();
+    resumeUpdateChecks();
+  }
 });
 
 tickTimers();
 setInterval(tickTimers, 1000);
 routeDetail();
-refreshAll().finally(schedulePoll).finally(maybeStartTour);
-setTimeout(maybeCheckUpdate, 2500);
+refreshAll().finally(schedulePoll).finally(() => {
+  maybeCheckLegacyApp().then((shown) => {
+    startupFlowReady = true;
+    if (!shown) {
+      maybeStartTour();
+      armUpdateChecksAfterStartup();
+    }
+  });
+});

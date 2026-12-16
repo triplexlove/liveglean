@@ -23,6 +23,11 @@
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/></svg>
         检测修复
       </button>
+      <button class="btn btn-ghost" id="open-update" title="检查是否有新版本">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M5 21h14a2 2 0 0 0 2-2v-3H3v3a2 2 0 0 0 2 2Z"/></svg>
+        <span class="btn-label">检查更新</span>
+        <span class="update-dot" id="update-dot" hidden aria-hidden="true"></span>
+      </button>
       <button class="btn btn-ghost" id="open-knowledge">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>
         知识库
@@ -42,7 +47,7 @@
     <span class="update-banner-text">发现新版本 <b id="update-banner-version"></b></span>
     <span class="spacer"></span>
     <button class="btn btn-sm btn-primary" id="update-banner-download" type="button">下载更新</button>
-    <button class="btn btn-sm btn-ghost" id="update-banner-dismiss" type="button">忽略</button>
+    <button class="btn btn-sm btn-ghost" id="update-banner-dismiss" type="button" title="不再自动提醒这个版本">忽略此版本</button>
   </div>
 
   <main class="page">
@@ -202,124 +207,216 @@
   </dialog>
 
   <dialog class="dialog" id="settings-dialog">
-    <form class="dialog-card" id="settings-form">
-      <header class="dialog-head dialog-head-row">
+    <form class="dialog-card settings-card" id="settings-form">
+      <header class="dialog-head settings-head">
         <div>
           <h3>设置</h3>
-          <p>改动保存后立即生效，只保存在这台电脑上。</p>
+          <p>所有更改只保存在这台电脑上，保存后立即生效。</p>
         </div>
-        <button type="button" class="btn btn-sm btn-ghost" id="open-diagnostics-from-settings">环境检测与修复</button>
       </header>
-      <div class="settings-grid">
-        <div class="field span-2">
-          <label for="s-output-dir">录像保存目录</label>
-          <input class="input" id="s-output-dir" name="output_dir" placeholder="留空使用默认目录（影片/抖音直播录像）">
-          <span class="help">每个主播一个文件夹，文件名是「日期时间 直播标题」。</span>
-        </div>
-        <div class="field">
-          <label for="s-record-format">保存格式</label>
-          <select class="select" id="s-record-format" name="record_format">
-            <option value="mp4">MP4（录完自动转封装）</option>
-            <option value="ts">TS（原始分片，最稳）</option>
-            <option value="flv">FLV</option>
-          </select>
-        </div>
-        <div class="field">
-          <label for="s-video-quality">录制画质</label>
-          <select class="select" id="s-video-quality" name="video_quality">
-            <option value="original">原画（不压缩，最大）</option>
-            <option value="standard">标准（H.264 · 720p · 30 帧）</option>
-            <option value="compact">省空间（H.265 · 720p · 30 帧）</option>
-          </select>
-          <span class="help">每小时约：原画 2~6GB，标准 300~400MB，省空间 200MB 左右（随画面变化）。</span>
-        </div>
-        <div class="field">
-          <label for="s-poll-interval">检测间隔（秒）</label>
-          <input class="input" id="s-poll-interval" name="poll_interval_sec" type="number" min="10" max="3600">
-          <span class="help">时段内每隔多久查一次开播，建议不低于 60。</span>
-        </div>
-        <div class="field">
-          <label for="s-stall-timeout">卡死判定（秒）</label>
-          <input class="input" id="s-stall-timeout" name="stall_timeout_sec" type="number" min="10" max="3600">
-          <span class="help">多久没有新画面就重连续录。</span>
-        </div>
-        <div class="field">
-          <label for="s-min-free">磁盘最低剩余（GB）</label>
-          <input class="input" id="s-min-free" name="min_free_gb" type="number" min="0" max="1000">
-          <span class="help">低于这个值不再开始新的录制。</span>
-        </div>
-        <div class="field">
-          <label for="s-retention-days">保留视频天数</label>
-          <input class="input" id="s-retention-days" name="retention_days" type="number" min="1" max="3650">
-          <span class="help">默认 30 天；到期自动删除视频文件，保留文字笔记。</span>
-        </div>
-        <label class="check span-2"><input type="checkbox" id="s-retention-enabled" name="retention_enabled"> 自动清理到期视频文件（默认开启；只删视频文件，保留转写、AI 笔记和问答文字）</label>
-        <div class="field">
-          <label for="s-proxy-mode">网络</label>
-          <select class="select" id="s-proxy-mode" name="proxy_mode">
-            <option value="direct">直连（推荐）</option>
-            <option value="system">跟随系统代理</option>
-            <option value="custom">自定义代理</option>
-          </select>
-        </div>
-        <div class="field span-2">
-          <label for="s-proxy-url">自定义代理地址</label>
-          <input class="input" id="s-proxy-url" name="proxy_url" placeholder="http://127.0.0.1:7897" spellcheck="false">
-        </div>
-        <div class="settings-divider span-2">AI 学习笔记</div>
-        <div class="field span-2">
-          <div class="field-label-row">
-            <label for="s-ai-base-url">AI 接口地址</label>
-            <div class="preset-buttons">
-              <button type="button" class="btn btn-sm btn-ghost" id="ai-use-deepseek">DeepSeek 预设</button>
-              <button type="button" class="btn btn-sm btn-ghost" id="ai-use-glm">GLM Coding Plan 预设</button>
+      <nav class="settings-tabs" id="settings-tabs" role="tablist" aria-label="设置分类">
+        <button type="button" data-stab="record" class="is-active" role="tab" aria-selected="true">录制与存储</button>
+        <button type="button" data-stab="ai" role="tab" aria-selected="false">AI 学习</button>
+        <button type="button" data-stab="network" role="tab" aria-selected="false">网络</button>
+        <button type="button" data-stab="update" role="tab" aria-selected="false">更新与维护</button>
+      </nav>
+      <div class="settings-scroll" id="settings-scroll">
+        <section class="settings-panel" data-spanel="record">
+          <div class="settings-group">
+            <div class="settings-group-head">
+              <h4>保存与画质</h4>
+              <p>录像放在哪里、录完怎么封装和压缩。</p>
+            </div>
+            <div class="settings-grid">
+              <div class="field span-2">
+                <label for="s-output-dir">录像保存目录</label>
+                <input class="input" id="s-output-dir" name="output_dir" placeholder="留空使用默认目录（影片/抖音直播录像）">
+                <span class="help">每个主播一个文件夹，文件名是「日期时间 直播标题」。</span>
+              </div>
+              <div class="field">
+                <label for="s-record-format">保存格式</label>
+                <select class="select" id="s-record-format" name="record_format">
+                  <option value="mp4">MP4（录完自动转封装）</option>
+                  <option value="ts">TS（原始分片，最稳）</option>
+                  <option value="flv">FLV</option>
+                </select>
+                <span class="help">MP4 通用；TS 断流后可保留分片继续录；FLV 不支持压缩画质。</span>
+              </div>
+              <div class="field">
+                <label for="s-video-quality">录制画质</label>
+                <select class="select" id="s-video-quality" name="video_quality">
+                  <option value="original">原画（不压缩，最大）</option>
+                  <option value="standard">标准（H.264 · 720p · 30 帧）</option>
+                  <option value="compact">省空间（H.265 · 720p · 30 帧）</option>
+                </select>
+                <span class="help">每小时约：原画 2~6GB，标准 300~400MB，省空间 200MB 左右（随画面变化）。</span>
+              </div>
+              <label class="check span-2"><input type="checkbox" id="s-keep-original" name="keep_original"> 转封装后保留原始 TS 分片（更安全但更占空间）</label>
             </div>
           </div>
-          <input class="input" id="s-ai-base-url" name="ai_base_url" placeholder="例如 https://api.deepseek.com/v1 或 https://open.bigmodel.cn/api/coding/paas/v4" spellcheck="false">
-          <span class="help">OpenAI 兼容接口地址，可用 DeepSeek 或 GLM Coding Plan 预设。音频不上传，只有文字和弹幕会发给这个接口。</span>
-        </div>
-        <div class="field span-2">
-          <label for="s-ai-model">模型</label>
-          <div class="ai-model-row">
-            <select class="select" id="s-ai-model-select" aria-label="从接口获取的模型列表">
-              <option value="">点「获取模型」从接口加载可用模型</option>
-            </select>
-            <button type="button" class="btn btn-sm" id="ai-fetch-models">获取模型</button>
-            <button type="button" class="btn btn-sm btn-primary" id="ai-test-connection">测试连接</button>
+          <div class="settings-group">
+            <div class="settings-group-head">
+              <h4>检测与录制</h4>
+              <p>调度器多久检查一次开播、卡死后如何重连，以及磁盘保护。</p>
+            </div>
+            <div class="settings-grid">
+              <div class="field">
+                <label for="s-poll-interval">检测间隔（秒）</label>
+                <input class="input" id="s-poll-interval" name="poll_interval_sec" type="number" min="10" max="3600">
+                <span class="help">时段内每隔多久查一次开播，建议不低于 60。</span>
+              </div>
+              <div class="field">
+                <label for="s-stall-timeout">卡死判定（秒）</label>
+                <input class="input" id="s-stall-timeout" name="stall_timeout_sec" type="number" min="10" max="3600">
+                <span class="help">多久没有新画面就重连续录。</span>
+              </div>
+              <div class="field">
+                <label for="s-min-free">磁盘最低剩余（GB）</label>
+                <input class="input" id="s-min-free" name="min_free_gb" type="number" min="0" max="1000">
+                <span class="help">低于这个值不再开始新的录制。</span>
+              </div>
+              <label class="check"><input type="checkbox" id="s-notify" name="notify"> 开播和录制结束时发 macOS 通知</label>
+            </div>
           </div>
-          <input class="input" id="s-ai-model" name="ai_model" placeholder="选择上方模型，或手动输入模型名" spellcheck="false">
-          <span class="help" id="ai-config-hint">模型不写死：填好接口地址和 API Key 后点「获取模型」，从接口返回的列表选择；获取失败也可以手动填写模型名。</span>
-        </div>
-        <div class="field">
-          <label for="s-ai-key">API Key</label>
-          <input class="input" id="s-ai-key" name="ai_api_key" type="password" placeholder="DeepSeek 等云端服务请填写真实 Key" spellcheck="false">
-        </div>
-        <label class="check"><input type="checkbox" id="s-ai-enabled" name="ai_enabled"> 启用 AI 学习笔记</label>
-        <label class="check"><input type="checkbox" id="s-ai-auto" name="ai_auto_analyze"> 录制结束后自动分析（默认关闭）</label>
-        <label class="check"><input type="checkbox" id="s-ai-chat" name="ai_chat_capture"> 录制时采集直播弹幕</label>
-        <p class="hint span-2">转写使用 Apple 系统离线语音（macOS 26+，无需下载模型）；文字/弹幕会发给上面的 AI 接口。在「录像库」里可以查看每场的 AI 笔记和问答。</p>
-        <div class="settings-divider span-2">应用更新</div>
-        <div class="field span-2">
-          <label for="s-update-manifest-url">更新检查地址（高级）</label>
-          <input class="input" id="s-update-manifest-url" name="update_manifest_url" placeholder="https://.../latest.json" spellcheck="false">
-          <span class="help">默认从 GitHub 检查新版本；如果网络不便，可换成自己的静态 latest.json 地址。</span>
-        </div>
-        <div class="field span-2">
-          <div class="update-row">
-            <span class="hint" id="settings-update-status">当前版本 —</span>
-            <span class="spacer"></span>
-            <button type="button" class="btn btn-sm" id="settings-check-update">检查新版本</button>
-            <button type="button" class="btn btn-sm btn-primary" id="settings-download-update" hidden>下载更新</button>
+          <div class="settings-group settings-retention">
+            <div class="settings-group-head">
+              <h4>自动清理旧视频</h4>
+              <p>到期只删除视频文件（含分片），保留录像记录、转写、AI 笔记和问答文字。</p>
+            </div>
+            <label class="check check-card"><input type="checkbox" id="s-retention-enabled" name="retention_enabled"><span><b>自动清理到期视频文件</b><small>默认开启；录制中和 AI 分析中的录像不会被清理。</small></span></label>
+            <div class="field retention-days-field">
+              <label for="s-retention-days">保留视频天数</label>
+              <div class="input-unit">
+                <input class="input" id="s-retention-days" name="retention_days" type="number" min="1" max="3650">
+                <span>天</span>
+              </div>
+              <span class="help">默认 30 天。关闭自动清理后，仍可到「存储与清理」手动清理旧录像。</span>
+            </div>
           </div>
-          <div class="update-notes" id="settings-update-notes" hidden></div>
-        </div>
-        <label class="check span-2"><input type="checkbox" id="s-notify" name="notify"> 开播和录制结束时发 macOS 通知</label>
-        <label class="check span-2"><input type="checkbox" id="s-keep-original" name="keep_original"> 转封装后保留原始 TS 分片</label>
+        </section>
+
+        <section class="settings-panel" data-spanel="ai" hidden>
+          <div class="settings-group">
+            <div class="settings-group-head">
+              <h4>AI 学习笔记</h4>
+              <p>录制结束后默认不会自动分析；在这里配置后，可在录像库手动点「AI 笔记」。</p>
+            </div>
+            <label class="check check-card"><input type="checkbox" id="s-ai-enabled" name="ai_enabled"><span><b>启用 AI 学习笔记</b><small>关闭后仍可正常录制和回看。</small></span></label>
+          </div>
+          <div class="settings-group">
+            <div class="settings-group-head">
+              <h4>1. 选择接口并填写 Key</h4>
+              <p>DeepSeek 和 GLM Coding Plan 可以一键填入接口地址；其他 OpenAI 兼容服务可手动填写。</p>
+            </div>
+            <div class="field">
+              <div class="field-label-row">
+                <label for="s-ai-base-url">AI 接口地址</label>
+                <div class="preset-buttons">
+                  <button type="button" class="btn btn-sm btn-ghost" id="ai-use-deepseek">DeepSeek 预设</button>
+                  <button type="button" class="btn btn-sm btn-ghost" id="ai-use-glm">GLM Coding Plan 预设</button>
+                </div>
+              </div>
+              <input class="input" id="s-ai-base-url" name="ai_base_url" placeholder="例如 https://api.deepseek.com/v1 或 https://open.bigmodel.cn/api/coding/paas/v4" spellcheck="false">
+            </div>
+            <div class="field">
+              <label for="s-ai-key">API Key</label>
+              <input class="input" id="s-ai-key" name="ai_api_key" type="password" placeholder="云端服务请填写真实 Key；本地服务可随便填" spellcheck="false">
+              <span class="help">只保存在本机数据库；音频和视频不上传，只有转写文字和弹幕会发给这个接口。</span>
+            </div>
+          </div>
+          <div class="settings-group">
+            <div class="settings-group-head">
+              <h4>2. 选择模型并测试</h4>
+              <p>先填好上面的 Key，再点「获取模型」；模型名不写死，拉取失败也可以手动填写。</p>
+            </div>
+            <div class="ai-model-row">
+              <select class="select" id="s-ai-model-select" aria-label="从接口获取的模型列表">
+                <option value="">点「获取模型」从接口加载可用模型</option>
+              </select>
+              <button type="button" class="btn" id="ai-fetch-models">获取模型</button>
+              <button type="button" class="btn btn-primary" id="ai-test-connection">测试连接</button>
+            </div>
+            <div class="field">
+              <label for="s-ai-model">模型名称</label>
+              <input class="input" id="s-ai-model" name="ai_model" placeholder="选择上方模型，或手动输入模型名" spellcheck="false">
+              <span class="help" id="ai-config-hint">模型不写死：先选 DeepSeek 或 GLM Coding Plan 预设，填好 API Key 后点「获取模型」，从接口返回的列表选择；获取失败也可以手动填写模型名。</span>
+            </div>
+          </div>
+          <div class="settings-group">
+            <div class="settings-group-head">
+              <h4>分析选项</h4>
+              <p>建议保持默认关闭自动分析，避免录制结束后意外触发 AI 请求。</p>
+            </div>
+            <label class="check check-card"><input type="checkbox" id="s-ai-auto" name="ai_auto_analyze"><span><b>录制结束后自动分析</b><small>默认关闭；开启后录完会自动进入分析队列。</small></span></label>
+            <label class="check check-card"><input type="checkbox" id="s-ai-chat" name="ai_chat_capture"><span><b>录制时采集直播弹幕</b><small>使用随 App 打包的免登录弹幕组件，配合转写一起分析。</small></span></label>
+            <p class="hint">转写使用 Apple 系统离线语音（macOS 26+，无需下载模型）。在「录像库」里可以查看每场的 AI 笔记和问答。</p>
+          </div>
+        </section>
+
+        <section class="settings-panel" data-spanel="network" hidden>
+          <div class="settings-group">
+            <div class="settings-group-head">
+              <h4>网络代理</h4>
+              <p>用于直播间检测、录制拉流和更新检查；AI 接口默认直连。</p>
+            </div>
+            <div class="field">
+              <label for="s-proxy-mode">网络模式</label>
+              <select class="select" id="s-proxy-mode" name="proxy_mode">
+                <option value="direct">直连（推荐）</option>
+                <option value="system">跟随系统代理</option>
+                <option value="custom">自定义代理</option>
+              </select>
+              <span class="help">直连不读取系统代理环境变量；跟随系统会使用系统代理；自定义可填写本地代理地址。</span>
+            </div>
+            <div class="field" id="proxy-url-field">
+              <label for="s-proxy-url">自定义代理地址</label>
+              <input class="input" id="s-proxy-url" name="proxy_url" placeholder="http://127.0.0.1:7897" spellcheck="false">
+              <span class="help">仅在「自定义代理」模式下生效。</span>
+            </div>
+          </div>
+        </section>
+
+        <section class="settings-panel" data-spanel="update" hidden>
+          <div class="settings-group">
+            <div class="settings-group-head">
+              <h4>应用更新</h4>
+              <p>检查新版本并在浏览器打开下载页面，不会在后台自动替换 App。</p>
+            </div>
+            <div class="update-panel-row">
+              <span class="hint" id="settings-update-status">当前版本 —</span>
+              <span class="spacer"></span>
+              <button type="button" class="btn btn-sm" id="settings-check-update"><span class="btn-label">检查新版本</span></button>
+              <button type="button" class="btn btn-sm btn-primary" id="settings-download-update" hidden>下载更新</button>
+            </div>
+            <div class="update-notes" id="settings-update-notes" hidden></div>
+            <details class="settings-advanced">
+              <summary>高级：更新检查地址</summary>
+              <div class="field">
+                <label for="s-update-manifest-url">更新检查地址</label>
+                <input class="input" id="s-update-manifest-url" name="update_manifest_url" placeholder="https://.../latest.json" spellcheck="false">
+                <span class="help">默认通过 gh-proxy 镜像访问，失败会自动回退到 ghfast.top 和直连；也可以换成自己的静态 latest.json 地址。</span>
+              </div>
+            </details>
+          </div>
+          <div class="settings-group">
+            <div class="settings-group-head">
+              <h4>运行环境</h4>
+              <p>检查录制组件、保存目录、磁盘空间、AI 配置和遗留临时文件。</p>
+            </div>
+            <div class="settings-env-row"><span class="hint" id="settings-env"></span></div>
+            <div class="update-panel-row">
+              <span class="hint">遇到异常时先运行检测；目录权限等常见问题支持一键修复。</span>
+              <span class="spacer"></span>
+              <button type="button" class="btn btn-sm" id="settings-open-diagnostics">环境检测与修复</button>
+            </div>
+          </div>
+        </section>
       </div>
-      <p class="hint" id="settings-env"></p>
-      <footer class="dialog-foot">
-        <button type="button" class="btn btn-ghost" data-close>取消</button>
-        <button type="submit" class="btn btn-primary">保存设置</button>
+      <footer class="dialog-foot settings-footer">
+        <span class="settings-save-state" id="settings-save-state">没有未保存的修改</span>
+        <span class="spacer"></span>
+        <button type="button" class="btn btn-ghost" id="settings-cancel">取消</button>
+        <button type="submit" class="btn btn-primary" id="settings-save">保存设置</button>
       </footer>
     </form>
   </dialog>
@@ -453,6 +550,63 @@
         <button type="submit" class="btn btn-danger" id="confirm-ok"></button>
       </footer>
     </form>
+  </dialog>
+
+  <dialog class="dialog" id="update-dialog" aria-labelledby="update-dialog-title">
+    <div class="dialog-card update-dialog-card">
+      <header class="update-dialog-head">
+        <span class="update-dialog-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M5 21h14a2 2 0 0 0 2-2v-3H3v3a2 2 0 0 0 2 2Z"/></svg>
+        </span>
+        <div class="dialog-head">
+          <span class="update-dialog-kicker">有新版本可用</span>
+          <h3 id="update-dialog-title">发现新版本 <span id="update-dialog-version"></span></h3>
+          <p id="update-dialog-current" class="tnum"></p>
+        </div>
+      </header>
+      <div class="update-dialog-notes-wrap">
+        <div class="update-dialog-label">更新内容</div>
+        <div class="update-dialog-notes" id="update-dialog-notes"></div>
+      </div>
+      <div class="update-dialog-safe">
+        <b>下载后需要手动安装</b>
+        <span>点击「下载更新」会在浏览器打开下载页，不会自动替换当前 App；你的设置、主播、笔记和录像都不受影响。</span>
+      </div>
+      <footer class="dialog-foot update-dialog-foot">
+        <button type="button" class="btn btn-ghost btn-sm update-ignore" id="update-dialog-ignore">忽略此版本</button>
+        <span class="spacer"></span>
+        <button type="button" class="btn btn-ghost" id="update-dialog-later">稍后提醒</button>
+        <button type="button" class="btn btn-primary" id="update-dialog-download">下载更新</button>
+      </footer>
+    </div>
+  </dialog>
+
+  <dialog class="dialog" id="legacy-app-dialog" aria-labelledby="legacy-app-title">
+    <div class="dialog-card legacy-app-card">
+      <header class="legacy-app-head">
+        <span class="legacy-app-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="16" height="16" rx="3"/><path d="M8 9h8M8 13h5"/></svg>
+        </span>
+        <div class="dialog-head">
+          <h3 id="legacy-app-title">发现旧版应用</h3>
+          <p>电脑里还保留着旧名字的「直播录制」App，和新版「拾播」同时存在。</p>
+        </div>
+      </header>
+      <div id="legacy-app-body">
+        <div class="legacy-safe-note">
+          <b>只移除旧版 App，不会删除你的数据</b>
+          <span>旧版 App 会移到废纸篓。主播、定时时段、AI 配置、转写笔记和录像视频都会保留。</span>
+        </div>
+        <div class="legacy-app-list" id="legacy-app-list"></div>
+      </div>
+      <div class="legacy-app-result" id="legacy-app-result" hidden></div>
+      <footer class="dialog-foot legacy-app-foot">
+        <span class="spacer"></span>
+        <button type="button" class="btn btn-ghost" id="legacy-app-later">暂不处理</button>
+        <button type="button" class="btn btn-primary" id="legacy-app-remove">移除旧版 App</button>
+        <button type="button" class="btn btn-primary" id="legacy-app-done" hidden>完成</button>
+      </footer>
+    </div>
   </dialog>
 
   <div class="tour-blocker" id="tour-blocker" hidden></div>

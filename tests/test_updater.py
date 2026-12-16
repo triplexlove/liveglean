@@ -6,8 +6,15 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import pytest
 
 from app.db import Database
-from app.settings import Settings
-from app.updater import UpdateError, check_for_update, is_newer, parse_version
+from app.settings import DEFAULT_UPDATE_MANIFEST_URL, LEGACY_UPDATE_MANIFEST_URL, Settings
+from app.updater import (
+    UpdateError,
+    check_for_update,
+    is_newer,
+    manifest_candidates,
+    parse_version,
+    proxied_download_url,
+)
 
 
 class _ManifestHandler(BaseHTTPRequestHandler):
@@ -102,3 +109,21 @@ def test_check_for_update_handles_same_old_invalid_and_http_errors(tmp_path):
     settings.update({"update_manifest_url": "https://example.invalid/latest.json", "proxy_mode": "direct"})
     with pytest.raises(UpdateError):
         asyncio.run(check_for_update(settings))
+
+
+def test_default_manifest_uses_mirror_with_fallbacks_and_migrates_legacy(tmp_path):
+    assert DEFAULT_UPDATE_MANIFEST_URL.startswith("https://gh-proxy.com/https://raw.githubusercontent.com/")
+    candidates = manifest_candidates(DEFAULT_UPDATE_MANIFEST_URL)
+    assert candidates[0] == DEFAULT_UPDATE_MANIFEST_URL
+    assert any(c.startswith("https://ghfast.top/") for c in candidates)
+    assert candidates[-1] == LEGACY_UPDATE_MANIFEST_URL
+    # 旧版保存的直连默认地址会自动迁移到镜像默认地址
+    db = Database(tmp_path / "app.db")
+    db.save_settings({"update_manifest_url": LEGACY_UPDATE_MANIFEST_URL})
+    assert Settings(db).get("update_manifest_url") == DEFAULT_UPDATE_MANIFEST_URL
+    # 自定义地址原样请求，不做镜像改写
+    assert manifest_candidates("https://example.com/latest.json") == ["https://example.com/latest.json"]
+    # 通过镜像获取清单时，GitHub 下载链接也走同一镜像
+    dl = "https://github.com/triplexlove/liveglean/releases/download/v1.0.0/LiveGlean-1.0.0-arm64.dmg"
+    assert proxied_download_url(dl, DEFAULT_UPDATE_MANIFEST_URL) == "https://gh-proxy.com/" + dl
+    assert proxied_download_url(dl, LEGACY_UPDATE_MANIFEST_URL) == dl

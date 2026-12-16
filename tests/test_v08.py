@@ -478,3 +478,47 @@ def test_reveal_endpoints(tmp_path, monkeypatch):
         rt.db.mark_video_cleaned(rid_missing, "2026-12-16T10:00:00", 0)
         r3 = client.post(f"/api/recordings/{rid_missing}/reveal")
         assert r3.status_code == 404 and "清理" in r3.json()["detail"]
+
+
+# ---------- AI 未启用时的分析保护 ----------
+
+def test_analyze_api_guard_when_ai_disabled_or_unconfigured(tmp_path, monkeypatch):
+    rt, rec_dir = make_runtime(tmp_path, monkeypatch)
+    video = rec_dir / "guard.mp4"
+    video.write_bytes(b"video")
+    rid = add_rec(rt.db, title="AI 保护测试", file_path=str(video), ai_status="none")
+    app = create_app(rt)
+    with TestClient(app) as client:
+        rt.settings.update({"ai_enabled": False})
+        res = client.post(f"/api/recordings/{rid}/analyze")
+        assert res.status_code == 409 and "启用" in res.json()["detail"]
+        rec = rt.db.get_recording(rid)
+        assert rec["ai_status"] == "none" and rec["ai_error"] is None
+
+        rt.settings.update({"ai_enabled": True, "ai_base_url": "", "ai_model": ""})
+        res = client.post(f"/api/recordings/{rid}/analyze")
+        assert res.status_code == 409 and "配置" in res.json()["detail"]
+        rec = rt.db.get_recording(rid)
+        assert rec["ai_status"] == "none" and rec["ai_error"] is None
+
+        rt.settings.update({"ai_base_url": "https://example.com/v1", "ai_model": "some-model"})
+        res = client.post(f"/api/recordings/{rid}/analyze")
+        assert res.status_code == 200
+        assert res.json()["ai_status"] == "queued"
+        assert rt.db.get_recording(rid)["ai_status"] == "queued"
+
+
+def test_analysis_manager_cancels_queued_job_when_ai_disabled(tmp_path):
+    db = Database(tmp_path / "app.db")
+    settings = Settings(db)
+    video = tmp_path / "queued.mp4"
+    video.write_bytes(b"video")
+    rid = add_rec(db, title="排队中任务", file_path=str(video), ai_status="none")
+    assert db.queue_ai(rid) is True
+    settings.update({"ai_enabled": False})
+    rec = db.next_queued_ai()
+    assert rec["id"] == rid
+    asyncio.run(AnalysisManager(db, settings)._process(rec))
+    row = db.get_recording(rid)
+    assert row["ai_status"] == "none" and row["ai_error"] is None
+    assert row["ai_progress"] == 0 and row["ai_stage"] == ""

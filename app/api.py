@@ -24,6 +24,7 @@ from .diagnostics import repair_environment, run_diagnostics
 from .douyin.room import ROOM_URL, fetch_room, preview_stream_url
 from .exports import build_batch_zip, build_recording_markdown, export_recording_filename
 from .finder import reveal_path
+from .legacy_app import current_app_bundle, find_legacy_apps, remove_legacy_apps
 from .runtime import Runtime
 from .scheduler import StreamerState
 from .updater import UpdateError, check_for_update
@@ -231,6 +232,18 @@ def create_app(rt: Runtime) -> FastAPI:
         repair = await asyncio.to_thread(repair_environment, rt.db, rt.settings)
         report = await asyncio.to_thread(run_diagnostics, rt.db, rt.settings, port)
         return {**report, "repaired": repair["actions"], "repair_errors": repair["errors"]}
+
+    # ---------- 旧版 App 检测与移除（更名后的临时迁移辅助） ----------
+
+    @app.get("/api/legacy-app")
+    async def legacy_app_status():
+        apps = await asyncio.to_thread(find_legacy_apps)
+        current = current_app_bundle()
+        return {"found": bool(apps), "apps": apps, "current_app": str(current) if current else None}
+
+    @app.post("/api/legacy-app/remove")
+    async def legacy_app_remove():
+        return await asyncio.to_thread(remove_legacy_apps)
 
     # ---------- 主播 ----------
 
@@ -632,6 +645,10 @@ def create_app(rt: Runtime) -> FastAPI:
             raise HTTPException(404, "录像记录不存在")
         if rec.get("status") == "recording":
             raise HTTPException(409, "这段录像还在录制中")
+        if not rt.settings.get("ai_enabled"):
+            raise HTTPException(409, "AI 学习笔记还没有启用，请先到「设置 → AI 学习」里启用并配置")
+        if not str(rt.settings.get("ai_base_url") or "").strip() or not str(rt.settings.get("ai_model") or "").strip():
+            raise HTTPException(409, "AI 接口还没配置完整，请先到「设置 → AI 学习」里填写接口地址和模型")
         if not rec.get("file_path") or not Path(rec["file_path"]).exists():
             raise HTTPException(400, "录像文件不存在，无法分析")
         if not rt.db.queue_ai(recording_id):
