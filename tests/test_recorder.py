@@ -43,3 +43,47 @@ def test_compact_encodes_hevc_with_hardware_encoder(manager):
     assert cmd_of(cmd, "-b:v") == "450k"
     assert SCALE_FILTER in cmd
     assert cmd_of(cmd, "-c:a") == "copy"
+
+
+def test_friendly_recording_error_hides_technical_cdn_timeout():
+    from app.recorder import friendly_recording_error
+
+    raw = ("反复无法拉流：[tcp @ 0x600002d6e6d0] Connection to tcp://"
+           "pull-cold-f5.douyincdn.com:80 failed: Operation timed out")
+    saved = friendly_recording_error(raw, saved=True)
+    assert "直播画面连接超时" in saved and "已保存已录内容" in saved
+    assert "pull-cold-f5" not in saved and "tcp @" not in saved
+    unsaved = friendly_recording_error(raw, saved=False)
+    assert "直播画面连接超时" in unsaved and "暂未录到内容" in unsaved
+    assert "已保存已录内容" not in unsaved
+    # 已经是友好文案时保持不变，普通业务错误不被改写
+    assert friendly_recording_error(saved, saved=True) == saved
+    assert friendly_recording_error("录制异常：boom", saved=True) == "录制异常：boom"
+
+
+def test_stream_url_candidates_rotate_away_from_failed_cdn_host():
+    from app.douyin.room import RoomInfo
+    from app.recorder import choose_stream_url, stream_url_candidates
+
+    room = RoomInfo(
+        web_rid="1",
+        stream_url="http://pull-a.douyincdn.com/live/primary.flv",
+        stream_urls={
+            "flv": {
+                "FULL_HD1": "http://pull-a.douyincdn.com/live/primary.flv",
+                "HD1": "http://pull-b.douyincdn.com/live/hd.flv",
+            },
+            "hls": {"FULL_HD1": "http://pull-c.douyincdn.com/live/hd.m3u8"},
+        },
+    )
+    candidates = stream_url_candidates(room)
+    assert candidates == [
+        "http://pull-a.douyincdn.com/live/primary.flv",
+        "http://pull-b.douyincdn.com/live/hd.flv",
+        "http://pull-c.douyincdn.com/live/hd.m3u8",
+    ]
+    assert choose_stream_url(room, {}) == candidates[0]
+    assert choose_stream_url(room, {"pull-a.douyincdn.com": 1}) == candidates[1]
+    assert choose_stream_url(room, {"pull-a.douyincdn.com": 1, "pull-b.douyincdn.com": 1}) == candidates[2]
+    assert choose_stream_url(room, {"pull-a.douyincdn.com": 1, "pull-b.douyincdn.com": 1,
+                                    "pull-c.douyincdn.com": 1}) == candidates[0]

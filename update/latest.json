@@ -1,8 +1,8 @@
 {
-  "version": "0.9.3",
+  "version": "0.9.4",
   "published_at": "2026-12-17",
-  "notes": "更新内容：\n- 智能分级检测：基础间隔默认 5 分钟；历史常开播时段和监控时段刚开始自动加快到约 2 分钟\n- 全局限速：最多同时检测 2 个主播，自动检查每分钟最多约 6 次，并自动错峰\n- 遇到抖音限流时自动冷却并按 5/15/30 分钟退避，显示「检测受限，稍后自动重试」\n- 一键检测降低并发并防止连续点击，检测更省流量、更稳定",
-  "download_url": "https://github.com/triplexlove/liveglean/releases/download/v0.9.3/LiveGlean-0.9.3-arm64.dmg",
-  "release_url": "https://github.com/triplexlove/liveglean/releases/tag/v0.9.3",
-  "sha256": "87a7f187648c729adb3e197119e83c250a6e81d9fe92f14a14fdcc981b8870e4"
+  "notes": "更新内容：\n- 拉流失败提示改为易懂中文：连接超时会说明已保存已录内容，并提示如何继续录制\n- 拉流重连自动切换备用 CDN 地址 / HLS，提高断流恢复成功率\n- 增加连续重试次数并优化重连等待；原始技术错误仅写入日志",
+  "download_url": "https://github.com/triplexlove/liveglean/releases/download/v0.9.4/LiveGlean-0.9.4-arm64.dmg",
+  "release_url": "https://github.com/triplexlove/liveglean/releases/tag/v0.9.4",
+  "sha256": "c9274d920edc1a69c2ff01da3fbb58fe5c688cfbfaa81fbe67205c5175745e1c"
 }

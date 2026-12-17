@@ -9,6 +9,7 @@ import time
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
+from urllib.parse import urlparse
 
 from .douyin.client import USER_AGENT, child_env
 from .douyin.room import RoomInfo, fetch_room
@@ -18,10 +19,11 @@ from .util import fmt_duration, parse_out_time, sanitize_filename
 log = logging.getLogger("douyin.recorder")
 
 FAST_FAIL_SEC = 20  # 分片存活不到这么久且异常退出，算一次快速失败
-MAX_FAST_FAILURES = 5  # 连续快速失败这么多次就放弃这一场
+MAX_FAST_FAILURES = 8  # 连续快速失败这么多次才放弃这一场（连接超时场景约多等几分钟）
 RECHECK_ATTEMPTS = 3  # 断流后确认开播状态的重试次数
 RECHECK_DELAY = 4
 RESTART_DELAY = 3
+MAX_RESTART_DELAY = 30  # 快速失败重连的等待上限
 STOP_GRACE_SEC = 15  # 停止时给 ffmpeg 收尾写文件的时间
 REMUX_TIMEOUT_SEC = 1800
 
@@ -31,6 +33,74 @@ SCALE_FILTER = (
     "h='if(gt(iw,ih),min(720,ih),min(1280,ih))':"
     "force_original_aspect_ratio=decrease:force_divisible_by=2,fps=30"
 )
+
+
+def friendly_recording_error(raw: str, *, saved: bool = True) -> str:
+    """把 ffmpeg/网络的原始报错转成非技术用户能看懂的中文提示；原始细节只写日志。"""
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    if text.startswith(("直播画面连接超时", "直播画面连续连接失败", "直播地址已失效", "网络中断", "磁盘空间不足")):
+        return text
+    low = text.lower()
+    timeout_keywords = (
+        "connection to tcp://", "operation timed out", "connection timed out", "timed out",
+        "network is unreachable", "connection refused", "no route to host",
+    )
+    expired_keywords = ("403", "401", "forbidden", "unauthorized", "404", "not found")
+    if "反复无法拉流" in text or any(k in low for k in timeout_keywords + expired_keywords + (
+        "failed to resolve", "name or service not known", "connection reset by peer", "broken pipe",
+    )):
+        if any(k in low for k in timeout_keywords):
+            if saved:
+                return "直播画面连接超时：抖音视频服务器暂时连不上，已保存已录内容。如果主播还在直播，稍后点「立即录制」可以继续录。"
+            return "直播画面连接超时：抖音视频服务器暂时连不上，暂未录到内容。请稍后点「立即录制」重试。"
+        if any(k in low for k in expired_keywords):
+            if saved:
+                return "直播地址已失效：抖音拒绝了拉流请求，已保存已录内容。稍后点「立即录制」可以重试。"
+            return "直播地址已失效：抖音拒绝了拉流请求，暂未录到内容。请稍后点「立即录制」重试。"
+        if saved:
+            return "直播画面连续连接失败：网络或抖音服务器不稳定，已保存已录内容。如果主播还在直播，稍后点「立即录制」可以继续录。"
+        return "直播画面连续连接失败：网络或抖音服务器不稳定，暂未录到内容。请稍后点「立即录制」重试。"
+    if "no space left" in low or "disk full" in low:
+        return "磁盘空间不足，录制已停止；请清理空间后再试。"
+    return text
+
+
+def stream_url_candidates(room: RoomInfo) -> list[str]:
+    """当前直播间可用的拉流地址：主地址 → 其它 FLV 清晰度 → HLS 备用地址，按去重顺序。"""
+    urls: list[str] = []
+
+    def add(value):
+        if isinstance(value, str) and value and value not in urls:
+            urls.append(value)
+
+    add(room.stream_url)
+    for group in ("flv", "hls"):
+        for value in (room.stream_urls.get(group) or {}).values():
+            add(value)
+    return urls
+
+
+def _url_host(url: str) -> str:
+    try:
+        return urlparse(str(url)).netloc.lower()
+    except Exception:
+        return str(url)
+
+
+def choose_stream_url(room: RoomInfo, host_failures: dict[str, int]) -> str | None:
+    """按主机失败次数选择下一个拉流地址：优先没失败过的主机，避开坏 CDN 节点。"""
+    urls = stream_url_candidates(room)
+    if not urls:
+        return room.stream_url
+    best = urls[0]
+    best_count = host_failures.get(_url_host(best), 0)
+    for url in urls[1:]:
+        count = host_failures.get(_url_host(url), 0)
+        if count < best_count:
+            best, best_count = url, count
+    return best
 
 
 @dataclass
@@ -224,7 +294,11 @@ class RecordingSession:
                 self.status = "completed"
             return None
         self.status = "failed"
-        self.error = "连接中断后暂时无法确认直播状态，若仍在直播会自动续录"
+        self.error = (
+            "网络中断：暂时无法确认主播是否还在直播，已保存已录内容，稍后会自动重试。"
+            if self.parts else
+            "网络中断：暂时无法确认主播是否还在直播，稍后会自动重试。"
+        )
         log.warning("断流后确认状态失败：%s", last_exc)
         return None
 
@@ -238,12 +312,17 @@ class RecordingSession:
 
     async def _supervise(self, room: RoomInfo) -> None:
         fast_failures = 0
+        host_failures: dict[str, int] = {}
         try:
             while True:
                 if self.stop_requested:  # 两个分片之间收到停止请求
                     self.status = "stopped"
                     break
-                part = await self._record_part(room.stream_url)
+                url = choose_stream_url(room, host_failures)
+                if not url:
+                    self.status, self.error = "failed", "直播流地址为空，暂时无法录制"
+                    break
+                part = await self._record_part(url)
                 if part.size > 0:
                     self.parts.append(part)
                 else:
@@ -254,10 +333,16 @@ class RecordingSession:
                 ended_cleanly = part.exit_code == 0 or part.elapsed >= FAST_FAIL_SEC
                 if ended_cleanly:
                     fast_failures = 0
+                    host_failures.clear()
                 else:
                     fast_failures += 1
+                    host = _url_host(url)
+                    host_failures[host] = host_failures.get(host, 0) + 1
                     if fast_failures >= MAX_FAST_FAILURES:
-                        self.status, self.error = "failed", f"反复无法拉流：{self._last_error_text()}"
+                        raw = self._last_error_text()
+                        log.warning("反复无法拉流（%s）：%s", self.streamer["nickname"], raw)
+                        self.status = "failed"
+                        self.error = friendly_recording_error(f"反复无法拉流：{raw}", saved=bool(self.parts))
                         break
                 again = await self._still_live()
                 if again is None:
@@ -266,7 +351,7 @@ class RecordingSession:
                     self.status = "stopped"
                     break
                 room = again
-                await asyncio.sleep(RESTART_DELAY * max(1, fast_failures))
+                await asyncio.sleep(min(MAX_RESTART_DELAY, RESTART_DELAY * max(1, fast_failures)))
         except Exception as e:  # 兜底：任何异常都要走到收尾，避免留下 recording 状态的记录
             log.exception("录制会话异常：%s", self.streamer["nickname"])
             self.status, self.error = "failed", f"录制异常：{e}"
@@ -282,7 +367,7 @@ class RecordingSession:
         status = self.status
         recorded = [p for p in self.parts if p.path.exists()]
         if not recorded and status != "stopped":
-            status, self.error = "failed", self.error or "没有录到任何画面"
+            status, self.error = "failed", friendly_recording_error(self.error or "", saved=False) or "没有录到任何画面"
         kept: list[Path] = []
         fmt = self.manager.settings.get("record_format")
         if recorded and fmt in ("mp4", "flv"):

@@ -25,6 +25,7 @@ from .douyin.room import ROOM_URL, fetch_room, preview_stream_url
 from .exports import build_batch_zip, build_recording_markdown, export_recording_filename
 from .finder import reveal_path
 from .legacy_app import current_app_bundle, find_legacy_apps, remove_legacy_apps
+from .recorder import friendly_recording_error
 from .runtime import Runtime
 from .scheduler import StreamerState
 from .updater import UpdateError, check_for_update
@@ -175,8 +176,12 @@ def create_app(rt: Runtime) -> FastAPI:
     def recording_payload(rec: dict) -> dict:
         path = Path(rec["file_path"]) if rec.get("file_path") else None
         exists = bool(path and path.exists())
+        rec_error = rec.get("error")
+        if rec_error:
+            rec_error = friendly_recording_error(str(rec_error), saved=bool(rec.get("file_path") or rec.get("parts")))
         return {
             **{k: v for k, v in rec.items() if k != "parts"},
+            "error": rec_error,
             "ai_status": rec.get("ai_status") or "none",
             "ai_error": rec.get("ai_error"),
             "video_cleaned": bool(rec.get("video_cleaned_at")),

@@ -522,3 +522,18 @@ def test_analysis_manager_cancels_queued_job_when_ai_disabled(tmp_path):
     row = db.get_recording(rid)
     assert row["ai_status"] == "none" and row["ai_error"] is None
     assert row["ai_progress"] == 0 and row["ai_stage"] == ""
+
+
+def test_recording_error_shown_in_api_is_user_friendly(tmp_path, monkeypatch):
+    rt, rec_dir = make_runtime(tmp_path, monkeypatch)
+    video = rec_dir / "failed.mp4"
+    video.write_bytes(b"video")
+    rid = add_rec(rt.db, title="拉流失败记录", file_path=str(video), status="failed")
+    raw = ("反复无法拉流：[tcp @ 0x600002d6e6d0] Connection to tcp://"
+           "pull-cold-f5.douyincdn.com:80 failed: Operation timed out")
+    rt.db.update_recording(rid, error=raw)
+    app = create_app(rt)
+    with TestClient(app) as client:
+        row = client.get("/api/library/recordings").json()["items"][0]
+        assert "直播画面连接超时" in row["error"] and "已保存已录内容" in row["error"]
+        assert "pull-cold-f5" not in row["error"] and "tcp @" not in row["error"]
