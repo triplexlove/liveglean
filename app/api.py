@@ -18,7 +18,7 @@ from pydantic import BaseModel, Field
 from . import __version__
 from .ai_analysis import AnalysisError, fetch_ai_models, test_ai_connection
 from .douyin.client import USER_AGENT
-from .douyin.errors import DouyinError
+from .douyin.errors import DetectionLimited, DouyinError
 from .douyin.resolve import resolve_target
 from .diagnostics import repair_environment, run_diagnostics
 from .douyin.room import ROOM_URL, fetch_room, preview_stream_url
@@ -253,24 +253,23 @@ def create_app(rt: Runtime) -> FastAPI:
 
     @app.post("/api/streamers/check-all")
     async def check_all_streamers():
-        """一键检测列表里的所有主播；只更新状态，绝不自动开始录制。"""
+        """一键检测列表里的所有主播；只更新状态，绝不自动开始录制。全局并发由调度器限制。"""
         rows = rt.db.list_streamers()
         if not rows:
-            return {"checked": 0, "live": 0, "errors": 0}
-        sem = asyncio.Semaphore(4)
+            return {"checked": 0, "live": 0, "errors": 0, "limited": 0}
 
         async def check_one(row: dict) -> StreamerState | None:
-            async with sem:
-                try:
-                    return await rt.scheduler.check(row, auto_start=False)
-                except Exception:
-                    return rt.scheduler.state_of(row["id"])
+            try:
+                return await rt.scheduler.check(row, auto_start=False)
+            except Exception:
+                return rt.scheduler.state_of(row["id"])
 
         states = [st for st in await asyncio.gather(*(check_one(r) for r in rows)) if st is not None]
         return {
             "checked": len(rows),
             "live": sum(1 for st in states if st.live_status == "live"),
             "errors": sum(1 for st in states if st.live_status == "error"),
+            "limited": sum(1 for st in states if st.live_status == "limited"),
         }
 
     @app.post("/api/streamers", status_code=201)
@@ -339,6 +338,8 @@ def create_app(rt: Runtime) -> FastAPI:
         row = get_streamer(streamer_id)
         try:
             room = await rt.scheduler.record_now(row)
+        except DetectionLimited as e:
+            raise HTTPException(429, str(e)) from e
         except (DouyinError, ValueError, RuntimeError) as e:
             raise HTTPException(502, f"获取直播状态失败：{e}") from e
         if not room.is_recordable:

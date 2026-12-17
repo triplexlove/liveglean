@@ -261,9 +261,9 @@
             </div>
             <div class="settings-grid">
               <div class="field">
-                <label for="s-poll-interval">检测间隔（秒）</label>
+                <label for="s-poll-interval">基础检测间隔（秒）</label>
                 <input class="input" id="s-poll-interval" name="poll_interval_sec" type="number" min="10" max="3600">
-                <span class="help">时段内每隔多久查一次开播，建议不低于 60。</span>
+                <span class="help">平时按这个间隔错峰检测，默认 300 秒（5 分钟）；历史常开播时段和监控时段刚开始会自动加快到约 2 分钟，出错/被限流时自动放慢。</span>
               </div>
               <div class="field">
                 <label for="s-stall-timeout">卡死判定（秒）</label>

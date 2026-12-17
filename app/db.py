@@ -308,6 +308,16 @@ class Database:
             rec["parts"] = []
         return rec
 
+    def recording_start_times(self, streamer_id: int, limit: int = 12) -> list[str]:
+        """该主播最近几次录像的开播时间（用于学习常开播时段，本地历史，不联网）。"""
+        with self._conn() as conn:
+            rows = conn.execute(
+                "SELECT started_at FROM recordings WHERE streamer_id = ? AND started_at != '' "
+                "ORDER BY started_at DESC LIMIT ?",
+                (streamer_id, max(1, min(100, int(limit)))),
+            ).fetchall()
+        return [str(r["started_at"]) for r in rows]
+
     # ---------- 状态 ----------
 
     def get_state(self, streamer_id: int) -> dict | None:

@@ -1,8 +1,8 @@
 {
-  "version": "0.9.2",
-  "published_at": "2026-12-16",
-  "notes": "更新内容：\n- 设置页全新改版：分类 Tab、分组卡片、固定保存栏、未保存提醒，AI 配置步骤更清晰\n- 更新检查优化：启动后、每 24 小时及窗口回到前台自动检查；发现新版本弹窗提示，可下载更新、稍后提醒或忽略此版本\n- 更新源默认走 gh-proxy 镜像并自动回退；下载链接同步使用可用镜像\n- 启动时自动检测旧名「直播录制」App，可一键移到废纸篓，主播、设置、录像和笔记数据都保留\n- 点击「AI 笔记 / AI 重试」前先检查 AI 是否已启用并配置，未启用时引导去设置，不再产生失败红字\n- 优化按钮加载状态与界面细节",
-  "download_url": "https://github.com/triplexlove/liveglean/releases/download/v0.9.2/LiveGlean-0.9.2-arm64.dmg",
-  "release_url": "https://github.com/triplexlove/liveglean/releases/tag/v0.9.2",
-  "sha256": "d65f2d28235f8d7328981596e674794a259b0e6bde1d7d52920e9fa9cf773280"
+  "version": "0.9.3",
+  "published_at": "2026-12-17",
+  "notes": "更新内容：\n- 智能分级检测：基础间隔默认 5 分钟；历史常开播时段和监控时段刚开始自动加快到约 2 分钟\n- 全局限速：最多同时检测 2 个主播，自动检查每分钟最多约 6 次，并自动错峰\n- 遇到抖音限流时自动冷却并按 5/15/30 分钟退避，显示「检测受限，稍后自动重试」\n- 一键检测降低并发并防止连续点击，检测更省流量、更稳定",
+  "download_url": "https://github.com/triplexlove/liveglean/releases/download/v0.9.3/LiveGlean-0.9.3-arm64.dmg",
+  "release_url": "https://github.com/triplexlove/liveglean/releases/tag/v0.9.3",
+  "sha256": "87a7f187648c729adb3e197119e83c250a6e81d9fe92f14a14fdcc981b8870e4"
 }

@@ -153,7 +153,7 @@ def test_check_all_checks_every_streamer_and_never_auto_records(tmp_path, monkey
     app = create_app(rt)
     with TestClient(app) as client:
         res = client.post("/api/streamers/check-all").json()
-        assert res == {"checked": 3, "live": 1, "errors": 0}
+        assert res == {"checked": 3, "live": 1, "errors": 0, "limited": 0}
         assert sorted(calls) == [(id1, False), (id2, False), (id3, False)]
         assert all(auto is False for _, auto in calls)
         assert client.get("/api/recordings").json() == []  # 一键检测不会产生录制

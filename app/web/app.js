@@ -230,6 +230,7 @@ function statusOf(s) {
   const st = s.state || {};
   if (s.recording) return { cls: "pill-rec", label: "录制中" };
   if (st.live_status === "live") return { cls: "pill-live", label: "直播中" };
+  if (st.live_status === "limited") return { cls: "pill-off-window", label: "检测受限" };
   if (st.live_status === "error") return { cls: "pill-error", label: "检测出错" };
   if (st.live_status === "offline") {
     return st.in_window ? { cls: "pill-idle", label: "未开播" } : { cls: "pill-off-window", label: "等待时段" };
@@ -286,7 +287,8 @@ function cardHTML(s) {
     notices.push(`<div class="notice">${icon("alert")}<span>本场直播未自动开始录制；需要录制请点「立即录制」</span></div>`);
   }
   if (st.last_error) {
-    notices.push(`<div class="notice is-error">${icon("alert")}<span>${esc(st.last_error)}</span></div>`);
+    const cls = st.live_status === "limited" ? "notice" : "notice is-error";
+    notices.push(`<div class="${cls}">${icon("alert")}<span>${esc(st.last_error)}</span></div>`);
   }
 
   const primary = rec
@@ -759,19 +761,27 @@ async function withSpinner(btn, fn) {
   }
 }
 
+let checkAllLockedUntil = 0;
 $("#check-all").addEventListener("click", async (e) => {
   const btn = e.currentTarget;
+  if (Date.now() < checkAllLockedUntil) return;
+  checkAllLockedUntil = Date.now() + 3000;
   await withSpinner(btn, async () => {
-    const res = await api("/api/streamers/check-all", { method: "POST" });
-    await refreshStreamers();
-    if (!res.checked) {
-      toast("还没有添加主播", "info");
-      return;
+    try {
+      const res = await api("/api/streamers/check-all", { method: "POST" });
+      await refreshStreamers();
+      if (!res.checked) {
+        toast("还没有添加主播", "info");
+        return;
+      }
+      const parts = [`已检测 ${res.checked} 个主播`];
+      if (res.live) parts.push(`${res.live} 个直播中`);
+      if (res.limited) parts.push(`${res.limited} 个检测受限，稍后自动重试`);
+      if (res.errors) parts.push(`${res.errors} 个检测出错`);
+      toast(parts.join("，") + "（不会自动开始录制）", (res.errors || res.limited) ? "info" : "success");
+    } catch (err) {
+      toast(err.message, "error");
     }
-    const parts = [`已检测 ${res.checked} 个主播`];
-    if (res.live) parts.push(`${res.live} 个直播中`);
-    if (res.errors) parts.push(`${res.errors} 个检测出错`);
-    toast(parts.join("，") + "（不会自动开始录制）", res.errors ? "info" : "success");
   });
 });
 

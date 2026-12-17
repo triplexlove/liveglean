@@ -29,7 +29,8 @@ DEFAULT_SETTINGS: dict = {
     "record_format": "mp4",  # mp4（录完转封装）| ts（原始分片）| flv
     "video_quality": "standard",  # original（原画不转码）| standard（H.264 720p）| compact（H.265 720p）
     "keep_original": False,  # 转封装后是否保留原始 ts 分片
-    "poll_interval_sec": 60,  # 时段内检查开播状态的间隔
+    "poll_interval_sec": 300,  # 基础检测间隔（秒）；常见开播时段会自动加快到 2 分钟
+    "poll_interval_migrated": False,  # 内部标记：已把旧版默认 60 秒迁移到 300 秒
     "stall_timeout_sec": 45,  # 多久没有新数据判定为卡死并重连
     "min_free_gb": 2,  # 磁盘剩余低于这个值就不再开始新录制
     "proxy_mode": "direct",  # direct（直连）| system（跟随环境变量）| custom
@@ -104,6 +105,17 @@ class Settings:
         # 旧版本保存过的 GitHub 直连默认地址自动迁移到默认镜像，避免继续超时
         if self._data.get("update_manifest_url") == LEGACY_UPDATE_MANIFEST_URL:
             self._data["update_manifest_url"] = DEFAULT_UPDATE_MANIFEST_URL
+        # 旧版默认 60 秒轮询太频繁，一次性迁移到新的智能检测基础间隔（300 秒）；用户之后仍可手动修改
+        if not self._data.get("poll_interval_migrated"):
+            migrated_interval = self._data.get("poll_interval_sec")
+            if migrated_interval == 60:
+                migrated_interval = DEFAULT_SETTINGS["poll_interval_sec"]
+            self._data["poll_interval_sec"] = migrated_interval
+            self._data["poll_interval_migrated"] = True
+            self._db.save_settings({
+                "poll_interval_sec": self._data["poll_interval_sec"],
+                "poll_interval_migrated": True,
+            })
 
     def all(self) -> dict:
         return dict(self._data)
@@ -148,6 +160,8 @@ class Settings:
                 merged[key] = self._int(value, key, lo=0, hi=10**15)
             elif key in _BOOL_KEYS:
                 merged[key] = self._bool(value)
+            elif key == "poll_interval_migrated":
+                merged[key] = bool(value)
             elif key == "record_format":
                 if value not in _FORMATS:
                     raise ValueError("保存格式只能是 mp4、ts 或 flv")

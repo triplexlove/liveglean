@@ -10,7 +10,7 @@ import re
 from dataclasses import dataclass, field
 
 from .client import DouyinClient
-from .errors import AntiBotChallenge, DouyinError, RoomUnavailable
+from .errors import AntiBotChallenge, DetectionLimited, DouyinError, RoomUnavailable
 
 ROOM_URL = "https://live.douyin.com/{rid}"
 LIVE_STATUS, OFFLINE_STATUS = 2, 4
@@ -197,12 +197,14 @@ async def fetch_room(client: DouyinClient, web_rid: str) -> RoomInfo:
     resp = await client.get(ROOM_URL.format(rid=web_rid), headers={"Referer": "https://live.douyin.com/"})
     html = resp.text
     if _CHALLENGE_MARK in html:
-        raise AntiBotChallenge("抖音要求通过人机验证，暂时拿不到直播间数据")
+        raise AntiBotChallenge("抖音要求通过人机验证，稍后会自动重试")
+    if resp.status_code in (403, 429, 444):
+        raise DetectionLimited(f"抖音暂时限制了访问（HTTP {resp.status_code}），稍后会自动重试")
     if resp.status_code != 200:
         raise DouyinError(f"直播间页面返回 HTTP {resp.status_code}")
     room = extract_room(html)
     if room is None:
-        raise RoomUnavailable("直播间页面里没有房间数据")
+        raise RoomUnavailable("抖音暂时没有返回直播间数据，稍后会自动重试")
 
     stream_url, all_urls = pick_stream_url(room)
     owner = room.get("owner") or {}

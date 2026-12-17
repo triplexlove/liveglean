@@ -110,3 +110,18 @@ def test_streamer_schedule_and_recording_roundtrip(tmp_path):
     assert db.list_schedules(sid) == []
     assert db.get_state(sid) is None
     assert db.get_recording(rid)["streamer_id"] is None
+
+def test_poll_interval_default_and_legacy_migration(tmp_path):
+    db = Database(tmp_path / "app.db")
+    assert Settings(db).get("poll_interval_sec") == 300
+
+    old_db = Database(tmp_path / "old.db")
+    old_db.save_settings({"poll_interval_sec": 60})
+    migrated = Settings(old_db)
+    assert migrated.get("poll_interval_sec") == 300
+    assert migrated.get("poll_interval_migrated") is True
+
+    # 迁移完成后，用户再次手动改成 60 秒不会再被自动改回去
+    migrated.update({"poll_interval_sec": 60})
+    assert Settings(old_db).get("poll_interval_sec") == 60
+
